@@ -746,6 +746,18 @@ async def ask_own_date(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_
     )
 
 
+def manual_entry(conn: sqlite3.Connection, chat_id: int, full_name: str, day: int, month: int) -> tuple[int] | None:
+    """An untagged entry someone typed for this person: same date, and the name matches their first name."""
+    first = (full_name.split() or [""])[0].lower()
+    for rowid, name in conn.execute(
+        "SELECT rowid, name FROM birthdays WHERE chat_id = ? AND day = ? AND month = ? AND user_id IS NULL", (chat_id, day, month)
+    ):
+        words = quiet(name).lower().split()
+        if first and words and (words[0] == first or quiet(name).lower() == full_name.lower()):
+            return (rowid,)
+    return None
+
+
 async def save_self(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, day: int, month: int, year: int | None) -> None:
     user = update.effective_user
     with db() as conn:
@@ -756,8 +768,13 @@ async def save_self(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id:
     with db() as conn:
         # Someone may have added this person already under another name: update that entry instead of a duplicate.
         row = conn.execute("SELECT rowid FROM birthdays WHERE chat_id = ? AND user_id = ?", (chat_id, user.id)).fetchone()
+        if not row:
+            row = manual_entry(conn, chat_id, user.full_name, day, month)
         if row:
-            conn.execute("UPDATE birthdays SET day = ?, month = ?, year = ? WHERE rowid = ?", (day, month, year, row[0]))
+            conn.execute(
+                "UPDATE birthdays SET day = ?, month = ?, year = COALESCE(?, year), user_id = ? WHERE rowid = ?",
+                (day, month, year, user.id, row[0]),
+            )
     if not row:
         save_birthday(chat_id, user.full_name, day, month, year, user.id)
     await say(
@@ -874,7 +891,8 @@ async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             raise ValueError
         day, month, year = parse_date(args[-1])
         if len(args) >= 2:
-            name, user_id = " ".join(args[:-1]), None
+            # Replying to someone's message tags them even when the name is typed: /add Олег 30.12
+            name, user_id = " ".join(args[:-1]), replied.id if replied else None
         elif replied:
             name, user_id = replied.full_name, replied.id
         else:

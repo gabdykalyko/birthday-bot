@@ -409,7 +409,7 @@ data = {"self_reg": GROUP}
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="31.12", user_data=data)
 u.effective_user.full_name = "Олег"
 run(bot.on_text(u, c))
-assert conn.execute("SELECT name, day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, ADMIN_ID)).fetchall() == [("Олег РМ", 31, 12, None)]
+assert conn.execute("SELECT name, day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, ADMIN_ID)).fetchall() == [("Олег РМ", 31, 12, 1995)]  # a date without a year keeps the known year
 
 # a profile birthday is offered with a one-tap confirmation
 u, c, r = fake(MEMBER_ID, MEMBER_ID, chat_type="private", args=[f"me{GROUP}"])
@@ -418,6 +418,25 @@ assert "указано: 30 декабря" in r[0], r
 edits, r = tap(MEMBER_ID, MEMBER_ID, f"me+:{GROUP}:30:12:0")
 assert conn.execute("SELECT day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, MEMBER_ID)).fetchone() == (30, 12, None)
 conn.execute("DELETE FROM birthdays WHERE user_id IN (?, ?)", (ADMIN_ID, MEMBER_ID))
+
+# a typed entry "Олег" 30.12 gets the tag when Oleg adds himself with the same date, no duplicate
+conn.execute("INSERT INTO birthdays (chat_id, name, day, month) VALUES (?, 'Олег', 30, 12)", (GROUP,))
+data = {"self_reg": GROUP}
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="30.12.1995", user_data=data)
+u.effective_user.full_name = "Олег РМ"
+run(bot.on_text(u, c))
+assert conn.execute("SELECT name, year, user_id FROM birthdays WHERE chat_id = ? AND month = 12 AND day = 30", (GROUP,)).fetchall() == [("Олег", 1995, ADMIN_ID)]
+assert bot.manual_entry(conn, GROUP, "Олег РМ", 30, 12) is None  # already tagged
+conn.execute("INSERT INTO birthdays (chat_id, name, day, month) VALUES (?, 'Олежка', 1, 1)", (GROUP,))
+assert bot.manual_entry(conn, GROUP, "Олег РМ", 1, 1) is None  # different name, don't guess
+conn.execute("DELETE FROM birthdays WHERE chat_id = ? AND name IN ('Олег', 'Олежка')", (GROUP,))
+
+# in the group an admin replies to someone's message with /add Name date -> tagged
+u, c, r = fake(GROUP, ADMIN_ID, args=["Дима", "28.12"])
+u.effective_message.reply_to_message = NS(from_user=NS(id=555, is_bot=False, full_name="Дима РМ"))
+run(bot.add_cmd(u, c))
+assert conn.execute("SELECT user_id FROM birthdays WHERE chat_id = ? AND name = 'Дима'", (GROUP,)).fetchone() == (555,)
+conn.execute("DELETE FROM birthdays WHERE chat_id = ? AND name = 'Дима'", (GROUP,))
 
 # bot added -> welcome with a setup link; removed -> forgotten; group -> supergroup keeps everything
 NEW = -1009
