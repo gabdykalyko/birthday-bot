@@ -757,14 +757,21 @@ async def ask_own_date(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_
 
 
 def manual_entry(conn: sqlite3.Connection, chat_id: int, full_name: str, day: int, month: int) -> tuple[int] | None:
-    """An untagged entry someone typed for this person: same date, and the name matches their first name."""
+    """An untagged entry someone typed for this person on the same date.
+
+    The name matches their first name, or it's the only untagged entry on that date
+    ("Настя" for "Анастасия"). Two untagged people on the same date and no name match: don't guess.
+    """
     first = (full_name.split() or [""])[0].lower()
-    for rowid, name in conn.execute(
+    rows = conn.execute(
         "SELECT rowid, name FROM birthdays WHERE chat_id = ? AND day = ? AND month = ? AND user_id IS NULL", (chat_id, day, month)
-    ):
+    ).fetchall()
+    for rowid, name in rows:
         words = quiet(name).lower().split()
         if first and words and (words[0] == first or quiet(name).lower() == full_name.lower()):
             return (rowid,)
+    if len(rows) == 1:
+        return (rows[0][0],)
     return None
 
 
@@ -902,7 +909,7 @@ async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         origin = external.origin
         replied = getattr(origin, "sender_user", None)
         as_channel = getattr(origin, "type", "") in ("chat", "channel")
-    log.info(
+    log.debug(
         "add: reply=%s external=%s origin=%s author_is_bot=%s as_channel=%s",
         original is not None,
         external is not None,

@@ -429,8 +429,12 @@ u.effective_user.full_name = "Олег РМ"
 run(bot.on_text(u, c))
 assert conn.execute("SELECT name, year, user_id FROM birthdays WHERE chat_id = ? AND month = 12 AND day = 30", (GROUP,)).fetchall() == [("Олег", 1995, ADMIN_ID)]
 assert bot.manual_entry(conn, GROUP, "Олег РМ", 30, 12) is None  # already tagged
+conn.execute("INSERT INTO birthdays (chat_id, name, day, month) VALUES (?, 'Настя', 6, 6)", (GROUP,))
+assert bot.manual_entry(conn, GROUP, "Анастасия", 6, 6) is not None  # the only untagged one that day
 conn.execute("INSERT INTO birthdays (chat_id, name, day, month) VALUES (?, 'Олежка', 1, 1)", (GROUP,))
-assert bot.manual_entry(conn, GROUP, "Олег РМ", 1, 1) is None  # different name, don't guess
+conn.execute("INSERT INTO birthdays (chat_id, name, day, month) VALUES (?, 'Петя', 1, 1)", (GROUP,))
+assert bot.manual_entry(conn, GROUP, "Олег РМ", 1, 1) is None  # two candidates, no name match: don't guess
+conn.execute("DELETE FROM birthdays WHERE chat_id = ? AND name IN ('Настя', 'Петя')", (GROUP,))
 conn.execute("DELETE FROM birthdays WHERE chat_id = ? AND name IN ('Олег', 'Олежка')", (GROUP,))
 
 # in the group an admin replies to someone's message with /add Name date -> tagged
