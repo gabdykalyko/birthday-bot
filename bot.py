@@ -448,7 +448,40 @@ def settings_view(at: str, before: int) -> tuple[str, InlineKeyboardMarkup]:
     times = [InlineKeyboardButton(mark(t == at, t), callback_data=f"t:{t}") for t in TIME_CHOICES]
     befores = [InlineKeyboardButton(mark(n == before, label), callback_data=f"b:{n}") for n, label in BEFORE_CHOICES]
     own = [InlineKeyboardButton("✍️ Свои поздравления", callback_data="g")]
-    return text, InlineKeyboardMarkup([times[:3], times[3:], befores[:2], befores[2:], own])
+    demo = [InlineKeyboardButton("🔔 Показать пример", callback_data="demo")]
+    return text, InlineKeyboardMarkup([times[:3], times[3:], befores[:2], befores[2:], own, demo])
+
+
+def demo_messages(conn: sqlite3.Connection, chat_id: int, today: dt.date, rng=random) -> list[str]:
+    """What the nearest birthday will look like: the heads-up and the greetings, without pinging anyone."""
+    items = upcoming(conn, chat_id, today)
+    if items:
+        date = items[0][1]
+        people = []
+        for rowid, d, name, year in items:
+            if d != date:
+                break
+            (personal,) = conn.execute("SELECT greeting FROM birthdays WHERE rowid = ?", (rowid,)).fetchone()
+            people.append((name, year, personal))
+        names = ", ".join(html.escape(quiet(name)) for name, _, _ in people)
+        title = f"👀 Пример: ближайший день рождения {date:%d.%m}, {names}"
+    else:
+        date, people = today, [("Аня", None, None)]
+        title = "👀 Пример: в этом списке пока никого нет, показываю на Ане"
+    at, before = settings(conn, chat_id)
+    custom = [text for _, text in custom_greetings(conn, chat_id)]
+    out = [title]
+    if before:
+        out.append(
+            f"<i>За {before} {plural(before, 'день', 'дня', 'дней')}, в {BEFORE_AT}:</i>\n\n"
+            + heads_up(before, date, [(name, year) for name, year, _ in people])
+        )
+    else:
+        out.append("<i>Заранее не предупреждаю (выключено в настройках).</i>")
+    for name, year, personal in people[:3]:
+        text = greeting(quiet(name), year, None, date, rng=rng, custom=custom, personal=personal)
+        out.append(f"<i>В сам день, в {at}:</i>\n\n{text}")
+    return out
 
 
 def greetings_view(custom: list[tuple[int, str]]) -> tuple[str, InlineKeyboardMarkup]:
@@ -980,6 +1013,13 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show_list(update, context)
     elif data == "groups":
         await groups_cmd(update, context)
+    elif data == "demo":
+        target = await resolve(update, context, change=False)
+        if target:
+            with db() as conn:
+                messages = demo_messages(conn, target[0], today())
+            for text in messages:
+                await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
     elif data == "pp" or data.startswith(("p:", "p+:", "p-:")):
         await person_button(update, context, data)
     elif data in ("settings", "g", "g?", "g+") or data.startswith("g-:"):

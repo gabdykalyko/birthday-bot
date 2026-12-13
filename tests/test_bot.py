@@ -339,6 +339,16 @@ u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="5 мая", user_da
 run(bot.on_text(u, c))
 assert r[0].startswith("Не понял")  # a bare date with nothing just added
 
+# demo shows the nearest person's heads-up and greeting, no pings
+demo = bot.demo_messages(conn, GROUP, dt.date(2026, 5, 1))
+assert demo[0] == "👀 Пример: ближайший день рождения 05.05, Бабушка, Тётя Галя", demo
+assert "За 7 дней, в 09:00" in demo[1] and "Бабушка (исполнится 76 лет), Тётя Галя (исполнится 66 лет)" in demo[1], demo
+assert len(demo) == 4 and "🎂 Бабушка!\n\nСвоё\nСегодня исполняется 76 лет." in demo[2] and "В сам день, в 10:15" in demo[3]
+assert all("tg://" not in m for m in demo)
+assert "никого нет" in bot.demo_messages(conn, 12345, dt.date(2026, 5, 1))[0]
+edits, r = tap(ADMIN_ID, ADMIN_ID, "demo")
+assert len(r) >= 3 and r[0].startswith("👀"), r
+
 # bot added -> welcome with a setup link; removed -> forgotten; group -> supergroup keeps everything
 NEW = -1009
 
