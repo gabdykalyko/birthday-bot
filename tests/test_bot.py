@@ -1,9 +1,11 @@
+import asyncio
 import datetime as dt
 import os
 import random
 import sqlite3
 import sys
 import tempfile
+from types import SimpleNamespace as NS
 
 tmp = tempfile.mkdtemp()
 os.environ["DB_PATH"] = os.path.join(tmp, "t.db")
@@ -47,6 +49,7 @@ assert bot.next_occurrence(29, 2, dt.date(2027, 1, 1)) == dt.date(2027, 2, 28)
 assert bot.next_occurrence(29, 2, dt.date(2027, 3, 1)) == dt.date(2028, 2, 29)
 
 conn = bot.connect()
+conn.isolation_level = None  # autocommit, so the bot's own connections see test data
 conn.executemany(
     "INSERT INTO birthdays (chat_id, name, day, month, year, user_id) VALUES (?, ?, ?, ?, ?, ?)",
     [
@@ -120,6 +123,119 @@ assert text.splitlines()[0] == "15.03 · Другой · сегодня", text
 assert text.splitlines()[-1].startswith("14.03 · Аня, 37 лет · через"), text
 assert len(bot.list_text(conn, 1, dt.date(2026, 3, 15), limit=1).splitlines()) == 2
 assert bot.list_text(conn, 99, dt.date(2026, 3, 15)).startswith("Пока пусто")
+
+# --- groups, admins and private-message setup --------------------------------
+GROUP, ADMIN_ID, MEMBER_ID = -100, 10, 20
+
+
+class FakeBot:
+    username = "testbot"
+
+    def __init__(self):
+        self.admins = {(GROUP, ADMIN_ID)}
+        self.sent = []
+
+    async def get_chat_member(self, chat_id, user_id):
+        if chat_id == -404:
+            raise bot.TelegramError("chat not found")
+        return NS(status="administrator" if (chat_id, user_id) in self.admins else "member")
+
+    async def get_chat(self, chat_id):
+        return NS(id=chat_id, title="Семья")
+
+    async def send_message(self, chat_id, text, **kwargs):
+        self.sent.append((chat_id, text))
+
+
+def fake(chat_id, user_id, chat_type="group", args=(), sender_chat=None):
+    replies = []
+
+    async def reply_text(text, **kwargs):
+        replies.append(text)
+
+    message = NS(sender_chat=sender_chat, reply_text=reply_text, reply_to_message=None)
+    update = NS(
+        effective_chat=NS(id=chat_id, type=chat_type, title="Семья"),
+        effective_user=NS(id=user_id),
+        effective_message=message,
+        callback_query=None,
+    )
+    return update, NS(bot=fake_bot, args=list(args)), replies
+
+
+fake_bot = FakeBot()
+run = asyncio.run
+
+# in the group: everyone reads, only admins change
+u, c, r = fake(GROUP, MEMBER_ID)
+assert run(bot.resolve(u, c, change=False)) == (GROUP, "")
+assert run(bot.resolve(u, c, change=True)) is None and "только админы" in r[0]
+u, c, r = fake(GROUP, ADMIN_ID)
+assert run(bot.resolve(u, c, change=True)) == (GROUP, "") and r == []
+u, c, r = fake(GROUP, 1087968824, sender_chat=NS(id=GROUP))  # anonymous admin
+assert run(bot.resolve(u, c, change=True)) == (GROUP, "")
+assert bot.group_title(conn, GROUP) == "Семья"  # the group got remembered
+
+# a member can't add from the group
+u, c, r = fake(GROUP, MEMBER_ID, args=["Вася", "01.02"])
+run(bot.add_cmd(u, c))
+assert conn.execute("SELECT count(*) FROM birthdays WHERE chat_id = ?", (GROUP,)).fetchone() == (0,)
+
+# private messages start on the personal list
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private")
+assert run(bot.resolve(u, c, change=True)) == (ADMIN_ID, "")
+
+# a member can't pick the group, even with a crafted deep link
+u, c, r = fake(MEMBER_ID, MEMBER_ID, chat_type="private", args=[f"g{GROUP}"])
+run(bot.help_cmd(u, c))
+assert "только её админы" in r[0] and bot.current_chat(conn, MEMBER_ID) == MEMBER_ID
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private")
+run(bot.choose(u, c, -404))
+assert "только её админы" in r[0] and bot.current_chat(conn, ADMIN_ID) == ADMIN_ID
+
+# the admin picks the group via the deep link and adds a birthday to it from private messages
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", args=[f"g{GROUP}"])
+run(bot.help_cmd(u, c))
+assert bot.current_chat(conn, ADMIN_ID) == GROUP and "группа «Семья»" in r[0]
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", args=["Вася", "01.02"])
+run(bot.add_cmd(u, c))
+assert r[0].startswith("📍 Семья\nЗаписал: Вася, 01.02"), r
+assert conn.execute("SELECT name FROM birthdays WHERE chat_id = ?", (GROUP,)).fetchall() == [("Вася",)]
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", args=["10:15"])
+run(bot.time_cmd(u, c))
+assert bot.settings(conn, GROUP)[0] == "10:15"
+
+# /groups lists only groups where the user is admin
+u, c, r = fake(MEMBER_ID, MEMBER_ID, chat_type="private")
+run(bot.groups_cmd(u, c))
+assert r[0].startswith("Пока нет групп")
+
+# demoted -> falls back to the personal list instead of editing the group
+fake_bot.admins.clear()
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", args=["Петя", "02.02"])
+run(bot.add_cmd(u, c))
+assert "больше не админ" in r[0] and bot.current_chat(conn, ADMIN_ID) == ADMIN_ID
+assert conn.execute("SELECT count(*) FROM birthdays WHERE name = 'Петя'").fetchone() == (0,)
+fake_bot.admins.add((GROUP, ADMIN_ID))
+
+# bot added -> welcome with a setup link; removed -> forgotten; group -> supergroup keeps everything
+NEW = -1009
+
+
+def joined(old, new):
+    return NS(my_chat_member=NS(chat=NS(id=GROUP, type="group", title="Семья"), old_chat_member=NS(status=old), new_chat_member=NS(status=new)))
+
+
+run(bot.membership(joined("left", "member"), NS(bot=fake_bot)))
+assert fake_bot.sent[-1][0] == GROUP and fake_bot.sent[-1][1].startswith("👋 Привет!")
+run(bot.membership(joined("member", "kicked"), NS(bot=fake_bot)))
+assert conn.execute("SELECT count(*) FROM groups WHERE chat_id = ?", (GROUP,)).fetchone() == (0,)
+bot.remember_group(conn, GROUP, "Семья")
+bot.set_current(conn, ADMIN_ID, GROUP)
+bot.migrate(conn, GROUP, NEW)
+assert conn.execute("SELECT name FROM birthdays WHERE chat_id = ?", (NEW,)).fetchall() == [("Вася",)]
+assert bot.settings(conn, NEW)[0] == "10:15" and bot.group_title(conn, NEW) == "Семья"
+assert bot.current_chat(conn, ADMIN_ID) == NEW
 
 # --- a database from the first version gets the new columns ------------------
 old_path = os.path.join(tmp, "old.db")
