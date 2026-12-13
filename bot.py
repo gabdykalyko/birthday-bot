@@ -64,6 +64,7 @@ PRIVATE_HELP = (
 GROUP_HELP = (
     "Я напоминаю о днях рождения в этой группе. {schedule}\n\n"
     "Кто когда празднует, смотрите кнопками ниже.\n"
+    "Каждый может добавить себя: кнопка «🎂 Добавить мой день рождения», в поздравлении я вас отмечу.\n"
     "Добавлять дни рождения и настраивать меня могут админы группы, в личке со мной, "
     "чтобы не засорять чат: кнопка «Настроить»."
 )
@@ -639,8 +640,9 @@ async def resolve(update: Update, context: ContextTypes.DEFAULT_TYPE, change: bo
 def setup_markup(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("⚙️ Настроить (для админов)", url=f"https://t.me/{context.bot.username}?start=g{chat_id}")],
+            [InlineKeyboardButton("🎂 Добавить мой день рождения", url=f"https://t.me/{context.bot.username}?start=me{chat_id}")],
             [InlineKeyboardButton("📅 Ближайшие", callback_data="next"), InlineKeyboardButton("📋 Все", callback_data="list")],
+            [InlineKeyboardButton("⚙️ Настроить (для админов)", url=f"https://t.me/{context.bot.username}?start=g{chat_id}")],
         ]
     )
 
@@ -672,6 +674,12 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat = update.effective_chat
         await send_group_help(context, chat.id, chat.title)
         return
+    if context.args and context.args[0].startswith("me"):
+        try:
+            await self_register(update, context, int(context.args[0][2:]))
+            return
+        except ValueError:
+            pass
     if context.args and context.args[0].startswith("g"):
         try:
             await choose(update, context, int(context.args[0][1:]))
@@ -691,6 +699,72 @@ def not_admin_text(title: str) -> str:
         "• выключить вам анонимность в правах админа,\n"
         "• или сделать меня админом группы, можно без единого права.\n\n"
         "Пока что всё, что вы добавляете здесь, идёт в ваш личный список."
+    )
+
+
+async def is_member(bot, chat_id: int, user_id: int) -> bool:
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+    except TelegramError:
+        return False
+    return member.status not in GONE
+
+
+async def self_register(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
+    """Someone pressed "add my birthday" in a group: offer the date from their profile, or ask for it."""
+    user = update.effective_user
+    with db() as conn:
+        title = group_title(conn, chat_id)
+    if not await is_member(context.bot, chat_id, user.id):
+        await say(update, f"Не вижу вас в группе «{title}». Добавить себя могут только её участники.", MAIN_KEYBOARD)
+        return
+    context.user_data.pop("adding", None)
+    context.user_data.pop("writing_greeting", None)
+    birthdate = None
+    with contextlib.suppress(TelegramError):
+        birthdate = (await context.bot.get_chat(user.id)).birthdate
+    if birthdate:
+        found = human_date(birthdate.day, birthdate.month, birthdate.year)
+        y = birthdate.year or 0
+        markup = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("✅ Да, записать", callback_data=f"me+:{chat_id}:{birthdate.day}:{birthdate.month}:{y}")],
+                [InlineKeyboardButton("✏️ Другая дата", callback_data=f"me?:{chat_id}")],
+            ]
+        )
+        await say(update, f"🎂 Записать вас в «{title}»?\n\nВ профиле Telegram у вас указано: {found}.", markup)
+        return
+    await ask_own_date(update, context, chat_id, title)
+
+
+async def ask_own_date(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, title: str) -> None:
+    context.user_data["self_reg"] = chat_id
+    await say(
+        update,
+        f"🎂 Когда ваш день рождения? Запишу вас в «{title}».\n\n"
+        "Например: 30 декабря или 30.12.1995 (с годом посчитаю возраст).",
+    )
+
+
+async def save_self(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, day: int, month: int, year: int | None) -> None:
+    user = update.effective_user
+    with db() as conn:
+        title = group_title(conn, chat_id)
+    if not await is_member(context.bot, chat_id, user.id):
+        await say(update, f"Не вижу вас в группе «{title}». Добавить себя могут только её участники.")
+        return
+    with db() as conn:
+        # Someone may have added this person already under another name: update that entry instead of a duplicate.
+        row = conn.execute("SELECT rowid FROM birthdays WHERE chat_id = ? AND user_id = ?", (chat_id, user.id)).fetchone()
+        if row:
+            conn.execute("UPDATE birthdays SET day = ?, month = ?, year = ? WHERE rowid = ?", (day, month, year, row[0]))
+    if not row:
+        save_birthday(chat_id, user.full_name, day, month, year, user.id)
+    await say(
+        update,
+        f"✅ Готово! Записал вас в «{title}»: {human_date(day, month, year)}.\n"
+        "В день рождения я поздравлю вас в группе и отмечу 🎉",
+        MAIN_KEYBOARD,
     )
 
 
@@ -1002,7 +1076,16 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if action:
         context.user_data.pop("adding", None)
         context.user_data.pop("writing_greeting", None)
+        context.user_data.pop("self_reg", None)
         await action(update, context)
+        return
+    if "self_reg" in context.user_data:
+        try:
+            day, month, year = parse_date(text)
+        except ValueError:
+            await say(update, "Не понял дату 🙈 Напишите так: 30 декабря или 30.12.1995")
+            return
+        await save_self(update, context, context.user_data.pop("self_reg"), day, month, year)
         return
     writing = context.user_data.pop("writing_greeting", None)
     if writing is not None:
@@ -1043,6 +1126,16 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show_list(update, context)
     elif data == "groups":
         await groups_cmd(update, context)
+    elif data.startswith("me+:"):
+        _, chat_id, day, month, year = data.split(":")
+        await query.edit_message_reply_markup(None)
+        await save_self(update, context, int(chat_id), int(day), int(month), int(year) or None)
+    elif data.startswith("me?:"):
+        chat_id = int(data[4:])
+        with db() as conn:
+            title = group_title(conn, chat_id)
+        await query.edit_message_reply_markup(None)
+        await ask_own_date(update, context, chat_id, title)
     elif data == "demo":
         target = await resolve(update, context, change=False)
         if target:

@@ -165,7 +165,7 @@ def fake(chat_id, user_id, chat_type="group", args=(), sender_chat=None, text=No
     message = NS(sender_chat=sender_chat, reply_text=reply_text, reply_to_message=None, text=text)
     update = NS(
         effective_chat=NS(id=chat_id, type=chat_type, title="Семья"),
-        effective_user=NS(id=user_id),
+        effective_user=NS(id=user_id, full_name=f"User {user_id}"),
         effective_message=message,
         callback_query=None,
     )
@@ -234,7 +234,11 @@ def tap(chat_id, user_id, data, chat_type="private", message_text=None):
     async def edit_message_text(text, **kwargs):
         edits.append(text)
 
-    u.callback_query = NS(data=data, answer=answer, edit_message_text=edit_message_text, message=message_text)
+    async def edit_message_reply_markup(markup=None):
+        pass
+
+    u.callback_query = NS(data=data, answer=answer, edit_message_text=edit_message_text, message=message_text,
+                          edit_message_reply_markup=edit_message_reply_markup)
     run(bot.button(u, c))
     return edits, r
 
@@ -365,6 +369,55 @@ edits, r = tap(GROUP, MEMBER_ID, "list", chat_type="group", message_text=NS(text
 assert len(edits) == 1 and "Вася" in edits[0] and replies == [], (edits, replies)
 edits, r = tap(GROUP, MEMBER_ID, "next", chat_type="group", message_text=NS(text="👋 Привет! Я напоминаю о днях рождения в этой группе.", reply_text=reply_under))
 assert edits == [] and len(replies) == 1 and "Вася" in replies[0]
+
+# members add themselves: from the profile birthday or by typing; not members can't; no duplicates
+STRANGER = 30
+
+
+async def get_chat_member(chat_id, user_id):
+    if chat_id == -404:
+        raise bot.TelegramError("chat not found")
+    if user_id == STRANGER:
+        return NS(status="left")
+    return NS(status="administrator" if (chat_id, user_id) in fake_bot.admins else "member")
+
+
+async def get_chat(chat_id):
+    if chat_id == MEMBER_ID:
+        return NS(id=chat_id, title=None, birthdate=NS(day=30, month=12, year=None))
+    return NS(id=chat_id, title="Семья", birthdate=None)
+
+
+fake_bot.get_chat_member, fake_bot.get_chat = get_chat_member, get_chat
+
+u, c, r = fake(STRANGER, STRANGER, chat_type="private", args=[f"me{GROUP}"])
+run(bot.help_cmd(u, c))
+assert r[0].startswith("Не вижу вас в группе «Семья»"), r
+
+data = {}
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", args=[f"me{GROUP}"], user_data=data)
+u.effective_user.full_name = "Олег РМ"
+run(bot.help_cmd(u, c))
+assert data == {"self_reg": GROUP} and "Когда ваш день рождения" in r[0], (data, r)
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="30 декабря 1995", user_data=data)
+u.effective_user.full_name = "Олег РМ"
+run(bot.on_text(u, c))
+assert "Записал вас в «Семья»: 30 декабря 1995" in r[0] and "self_reg" not in data, r
+assert conn.execute("SELECT name, day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, ADMIN_ID)).fetchall() == [("Олег РМ", 30, 12, 1995)]
+# again with another date -> the same row is updated, even if they changed their Telegram name
+data = {"self_reg": GROUP}
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="31.12", user_data=data)
+u.effective_user.full_name = "Олег"
+run(bot.on_text(u, c))
+assert conn.execute("SELECT name, day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, ADMIN_ID)).fetchall() == [("Олег РМ", 31, 12, None)]
+
+# a profile birthday is offered with a one-tap confirmation
+u, c, r = fake(MEMBER_ID, MEMBER_ID, chat_type="private", args=[f"me{GROUP}"])
+run(bot.help_cmd(u, c))
+assert "указано: 30 декабря" in r[0], r
+edits, r = tap(MEMBER_ID, MEMBER_ID, f"me+:{GROUP}:30:12:0")
+assert conn.execute("SELECT day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, MEMBER_ID)).fetchone() == (30, 12, None)
+conn.execute("DELETE FROM birthdays WHERE user_id IN (?, ?)", (ADMIN_ID, MEMBER_ID))
 
 # bot added -> welcome with a setup link; removed -> forgotten; group -> supergroup keeps everything
 NEW = -1009
