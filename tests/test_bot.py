@@ -266,6 +266,37 @@ assert "больше не админ" in r[0] and bot.current_chat(conn, ADMIN_I
 assert conn.execute("SELECT count(*) FROM birthdays WHERE name = 'Петя'").fetchone() == (0,)
 fake_bot.admins.add((GROUP, ADMIN_ID))
 
+# custom greetings: ИМЯ is replaced, otherwise the name goes first; HTML in the text is escaped
+assert bot.fill("ИМЯ, с днём рождения!", "<b>x</b>") == "<b>x</b>, с днём рождения!"
+assert bot.fill("Счастья <3", "Аня") == "🎂 Аня!\n\nСчастья &lt;3"
+assert bot.greeting("Аня", 1990, None, dt.date(2026, 3, 14), custom=["Ура, ИМЯ!"]) == "Ура, Аня!\nСегодня исполняется 36 лет."
+
+bot.set_current(conn, ADMIN_ID, GROUP)  # the demotion check above switched them to their own list
+edits, r = tap(ADMIN_ID, ADMIN_ID, "g")
+assert "стандартные" in edits[0]
+data = {}
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", user_data=data)
+u.callback_query = NS(data="g+", answer=lambda *a, **k: asyncio.sleep(0), edit_message_text=None)
+run(bot.button(u, c))
+assert data == {"writing_greeting": True} and "ИМЯ" in r[0]
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="ИМЯ, ты лучшая! 🎉", user_data=data)
+run(bot.on_text(u, c))
+assert data == {} and r[1] == "Аня, ты лучшая! 🎉", r
+with bot.db() as c2:
+    gid, text = bot.custom_greetings(c2, GROUP)[0]
+assert text == "ИМЯ, ты лучшая! 🎉"
+# the group's midnight greeting now uses it
+conn.execute("UPDATE chats SET last_sent = NULL WHERE chat_id = ?", (GROUP,))
+conn.execute("INSERT INTO birthdays (chat_id, name, day, month) VALUES (?, 'Катя', 1, 4)", (GROUP,))
+due = [t for chat, kind, t in bot.due_messages(conn, at(4, 1, 12, 0)) if chat == GROUP and kind == "today"]
+assert due == ["Катя, ты лучшая! 🎉"], due
+# a member can't delete it; the admin can
+edits, r = tap(GROUP, MEMBER_ID, f"g-:{gid}", chat_type="group")
+assert len(bot.custom_greetings(conn, GROUP)) == 1
+edits, r = tap(ADMIN_ID, ADMIN_ID, f"g-:{gid}")
+assert bot.custom_greetings(conn, GROUP) == [] and "стандартные" in edits[0]
+conn.execute("INSERT INTO greetings (chat_id, text) VALUES (?, 'Своё')", (GROUP,))
+
 # bot added -> welcome with a setup link; removed -> forgotten; group -> supergroup keeps everything
 NEW = -1009
 
@@ -284,9 +315,10 @@ assert conn.execute("SELECT count(*) FROM groups WHERE chat_id = ?", (GROUP,)).f
 bot.remember_group(conn, GROUP, "Семья")
 bot.set_current(conn, ADMIN_ID, GROUP)
 bot.migrate(conn, GROUP, NEW)
-assert conn.execute("SELECT name FROM birthdays WHERE chat_id = ? ORDER BY name", (NEW,)).fetchall() == [("Бабушка",), ("Вася",)]
+assert conn.execute("SELECT name FROM birthdays WHERE chat_id = ? ORDER BY name", (NEW,)).fetchall() == [("Бабушка",), ("Вася",), ("Катя",)]
 assert bot.settings(conn, NEW)[0] == "10:15" and bot.group_title(conn, NEW) == "Семья"
 assert bot.current_chat(conn, ADMIN_ID) == NEW
+assert [t for _, t in bot.custom_greetings(conn, NEW)] == ["Своё"]
 
 # --- real defaults: greeting at midnight, heads-up in the daytime -------------
 bot.BEFORE_AT = "10:00"

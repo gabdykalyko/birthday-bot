@@ -38,6 +38,9 @@ BEFORE_AT = dt.time.fromisoformat(os.environ.get("REMIND_BEFORE_AT", "10:00")).s
 DEFAULT_BEFORE = int(os.environ.get("REMIND_BEFORE_DAYS", "3"))
 MAX_BEFORE = 30
 MAX_NAME = 64
+MAX_GREETINGS = 20
+MAX_GREETING_LEN = 1000
+NAME_MARK = "ИМЯ"
 DB_PATH = os.environ.get("DB_PATH", "birthdays.db")
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
@@ -141,6 +144,10 @@ def connect() -> sqlite3.Connection:
         conn.execute("CREATE TABLE IF NOT EXISTS groups (chat_id INTEGER PRIMARY KEY, title TEXT)")
         # Which list a user is editing in private messages: their own chat id or a group's.
         conn.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, current_chat INTEGER)")
+        # A chat's own greeting texts; when there are any they replace the built-in ones.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS greetings (id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, text TEXT NOT NULL)"
+        )
         # Who set up which group, so /groups doesn't have to ask Telegram about every group the bot is in.
         conn.execute(
             "CREATE TABLE IF NOT EXISTS admins (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (chat_id, user_id))"
@@ -308,8 +315,23 @@ def birthdays_on(conn: sqlite3.Connection, date: dt.date) -> list[tuple[int, str
     ).fetchall()
 
 
-def greeting(name: str, year: int | None, user_id: int | None, today: dt.date, rng=random) -> str:
-    text = rng.choice(GREETINGS).format(name=mention(name, user_id))
+def custom_greetings(conn: sqlite3.Connection, chat_id: int) -> list[tuple[int, str]]:
+    return conn.execute("SELECT id, text FROM greetings WHERE chat_id = ? ORDER BY id", (chat_id,)).fetchall()
+
+
+def fill(template: str, name_html: str) -> str:
+    """A user-written greeting as HTML: ИМЯ becomes the name, or the name goes first if ИМЯ is missing."""
+    text = html.escape(template)
+    if NAME_MARK in text:
+        return text.replace(NAME_MARK, name_html)
+    return f"🎂 {name_html}!\n\n{text}"
+
+
+def greeting(
+    name: str, year: int | None, user_id: int | None, today: dt.date, rng=random, custom: list[str] | None = None
+) -> str:
+    name_html = mention(name, user_id)
+    text = fill(rng.choice(custom), name_html) if custom else rng.choice(GREETINGS).format(name=name_html)
     if year:
         text += f"\nСегодня исполняется {years(today.year - year)}."
     return text
@@ -346,7 +368,8 @@ def due_messages(conn: sqlite3.Connection, now: dt.datetime) -> list[tuple[int, 
     for chat_id, name, year, user_id in birthdays_on(conn, today):
         at, _, last_sent, _ = state.get(chat_id, defaults)
         if last_sent != today.isoformat() and hhmm >= at:
-            todays.setdefault(chat_id, []).append(greeting(name, year, user_id, today))
+            custom = [text for _, text in custom_greetings(conn, chat_id)]
+            todays.setdefault(chat_id, []).append(greeting(name, year, user_id, today, custom=custom))
     for chat_id, texts in todays.items():
         out.extend((chat_id, "today", text) for text in texts)
 
@@ -390,7 +413,39 @@ def settings_view(at: str, before: int) -> tuple[str, InlineKeyboardMarkup]:
 
     times = [InlineKeyboardButton(mark(t == at, t), callback_data=f"t:{t}") for t in TIME_CHOICES]
     befores = [InlineKeyboardButton(mark(n == before, label), callback_data=f"b:{n}") for n, label in BEFORE_CHOICES]
-    return text, InlineKeyboardMarkup([times[:3], times[3:], befores[:2], befores[2:]])
+    own = [InlineKeyboardButton("✍️ Свои поздравления", callback_data="g")]
+    return text, InlineKeyboardMarkup([times[:3], times[3:], befores[:2], befores[2:], own])
+
+
+def greetings_view(custom: list[tuple[int, str]]) -> tuple[str, InlineKeyboardMarkup]:
+    def short(text: str) -> str:
+        line = " ".join(text.split())
+        return line if len(line) <= 60 else line[:59] + "…"
+
+    if custom:
+        lines = [f"{i}. {short(text)}" for i, (_, text) in enumerate(custom, 1)]
+        text = (
+            "✍️ Ваши поздравления. Каждый раз беру случайное из них:\n\n" + "\n".join(lines)
+            + "\n\nУдалите все, и вернутся стандартные."
+        )
+    else:
+        examples = "\n".join(f"• {g.format(name='Аня')}" for g in GREETINGS)
+        text = f"✍️ Сейчас стандартные поздравления, беру случайное:\n\n{examples}\n\nДобавьте своё, и я буду поздравлять вашими текстами."
+    buttons = [[InlineKeyboardButton("➕ Добавить своё", callback_data="g+")]]
+    if custom:
+        trash = [InlineKeyboardButton(f"🗑 {i}", callback_data=f"g-:{gid}") for i, (gid, _) in enumerate(custom, 1)]
+        buttons += [trash[i : i + 7] for i in range(0, len(trash), 7)]
+        buttons.append([InlineKeyboardButton("👀 Пример", callback_data="g?")])
+    buttons.append([InlineKeyboardButton("⬅️ Настройки", callback_data="settings")])
+    return text, InlineKeyboardMarkup(buttons)
+
+
+GREETING_PROMPT = (
+    "Напишите поздравление одним сообщением.\n\n"
+    f"Вместо имени напишите {NAME_MARK}, я подставлю нужное имя. Например:\n"
+    f"«{NAME_MARK}, с днём рождения! 🎉 Оставайся такой же классной!»\n\n"
+    f"Если не напишете {NAME_MARK}, я поставлю имя в начало."
+)
 
 
 def list_text(
@@ -730,6 +785,31 @@ async def start_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def save_greeting(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    target = await resolve(update, context, change=True)
+    if not target:
+        return
+    chat_id, header = target
+    text = text.strip()
+    if not text:
+        await say(update, "Пустое поздравление не добавляю.", header=header)
+        return
+    if len(text) > MAX_GREETING_LEN:
+        await say(update, f"Слишком длинно, сократите до {MAX_GREETING_LEN} символов.", header=header)
+        context.user_data["writing_greeting"] = True
+        return
+    with db() as conn:
+        if len(custom_greetings(conn, chat_id)) >= MAX_GREETINGS:
+            await say(update, f"Уже {MAX_GREETINGS} поздравлений, это максимум. Удалите какое-нибудь в ⚙️ Настройках.", header=header)
+            return
+        conn.execute("INSERT INTO greetings (chat_id, text) VALUES (?, ?)", (chat_id, text))
+        custom = custom_greetings(conn, chat_id)
+    await say(update, "✅ Добавил. Вот как это будет выглядеть:", header=header)
+    await update.effective_message.reply_text(fill(text, "Аня"), parse_mode=ParseMode.HTML)
+    view, markup = greetings_view(custom)
+    await say(update, view, markup)
+
+
 BUTTONS = {
     BTN_NEXT: next_cmd,
     BTN_LIST: list_cmd,
@@ -746,7 +826,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     action = BUTTONS.get(text)
     if action:
         context.user_data.pop("adding", None)
+        context.user_data.pop("writing_greeting", None)
         await action(update, context)
+        return
+    if context.user_data.pop("writing_greeting", False):
+        await save_greeting(update, context, update.effective_message.text or "")
         return
     adding = context.user_data.get("adding")
     if not adding:
@@ -778,6 +862,8 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show_list(update, context)
     elif data == "groups":
         await groups_cmd(update, context)
+    elif data in ("settings", "g", "g?", "g+") or data.startswith("g-:"):
+        await greetings_button(update, context, data)
     elif data == "cancel":
         await query.edit_message_text("Ок, ничего не удаляю.")
     elif data.startswith(("t:", "b:")):
@@ -811,6 +897,36 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.edit_message_text(
             header + (f"Удалил: {quiet(row[0])}" if row else "Не нашёл: уже удалено или сейчас выбран другой список.")
         )
+
+
+async def greetings_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str) -> None:
+    query = update.callback_query
+    target = await resolve(update, context, change=data in ("g+",) or data.startswith("g-:"))
+    if not target:
+        return
+    chat_id, header = target
+    if data == "g+":
+        if not is_private(update):
+            await say(update, "Свои поздравления добавляются в личке со мной.", setup_markup(context, chat_id))
+            return
+        context.user_data.pop("adding", None)
+        context.user_data["writing_greeting"] = True
+        await say(update, GREETING_PROMPT, header=header)
+        return
+    with db() as conn:
+        if data.startswith("g-:"):
+            conn.execute("DELETE FROM greetings WHERE id = ? AND chat_id = ?", (int(data[3:]), chat_id))
+        custom = custom_greetings(conn, chat_id)
+        if data == "settings":
+            text, markup = settings_view(*settings(conn, chat_id))
+        else:
+            text, markup = greetings_view(custom)
+    if data == "g?":
+        sample = greeting("Аня", None, None, today(), custom=[t for _, t in custom])
+        await update.effective_message.reply_text(sample, parse_mode=ParseMode.HTML)
+        return
+    with contextlib.suppress(TelegramError):
+        await query.edit_message_text(header + text, reply_markup=markup)
 
 
 async def membership(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -852,6 +968,7 @@ def migrate(conn: sqlite3.Connection, old: int, new: int) -> None:
     conn.execute("UPDATE OR IGNORE groups SET chat_id = ? WHERE chat_id = ?", (new, old))
     conn.execute("UPDATE users SET current_chat = ? WHERE current_chat = ?", (new, old))
     conn.execute("UPDATE OR IGNORE admins SET chat_id = ? WHERE chat_id = ?", (new, old))
+    conn.execute("UPDATE greetings SET chat_id = ? WHERE chat_id = ?", (new, old))
 
 
 async def send_due(context: ContextTypes.DEFAULT_TYPE) -> None:
