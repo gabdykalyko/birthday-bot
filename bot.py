@@ -6,6 +6,7 @@ import html
 import logging
 import os
 import random
+import re
 import sqlite3
 from zoneinfo import ZoneInfo
 
@@ -15,6 +16,7 @@ from telegram import (
     BotCommandScopeAllPrivateChats,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
     Update,
 )
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
@@ -30,7 +32,9 @@ from telegram.ext import (
 )
 
 TZ = ZoneInfo(os.environ.get("BOT_TZ", "Asia/Almaty"))
-DEFAULT_REMIND_AT = dt.time.fromisoformat(os.environ.get("REMIND_AT", "09:00")).strftime("%H:%M")
+DEFAULT_REMIND_AT = dt.time.fromisoformat(os.environ.get("REMIND_AT", "00:00")).strftime("%H:%M")
+# Heads-up "in 3 days" goes out in the daytime, not at midnight with the greeting.
+BEFORE_AT = dt.time.fromisoformat(os.environ.get("REMIND_BEFORE_AT", "10:00")).strftime("%H:%M")
 DEFAULT_BEFORE = int(os.environ.get("REMIND_BEFORE_DAYS", "3"))
 MAX_BEFORE = 30
 MAX_NAME = 64
@@ -41,22 +45,19 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 PRIVATE_HELP = (
-    "🎂 Я помню дни рождения, напоминаю заранее и поздравляю в сам день.\n\n"
-    "Сейчас настраиваем: {where}. Сменить: /groups\n"
-    "Пишу {schedule} ({tz}).\n\n"
-    "/add Имя ДД.ММ — добавить (с годом ДД.ММ.ГГГГ посчитаю возраст)\n"
-    "/add @ник ДД.ММ — тегну в поздравлении\n"
-    "/next — ближайшие, /list — все, /remove — удалить\n"
-    "/time ЧЧ:ММ — во сколько писать\n"
-    "/before N — за сколько дней напоминать (0 — не напоминать)\n\n"
-    "Чтобы я поздравлял в группе: добавьте меня туда, выберите её в /groups и настраивайте здесь."
+    "🎂 Я помню дни рождения и поздравляю с ними.\n\n"
+    "Сейчас настраиваем: {where}.\n"
+    "{schedule}\n\n"
+    "Пользуйтесь кнопками внизу 👇\n\n"
+    "Чтобы я поздравлял в группе: добавьте меня в группу (кнопка «👥 Группы»), "
+    "нажмите там «Настроить» и возвращайтесь сюда."
 )
 
 GROUP_HELP = (
-    "Я напоминаю о днях рождения в этой группе: {schedule} ({tz}).\n\n"
-    "/next — ближайшие, /list — все.\n\n"
+    "Я напоминаю о днях рождения в этой группе. {schedule}\n\n"
+    "Кто когда празднует, смотрите кнопками ниже.\n"
     "Добавлять дни рождения и настраивать меня могут админы группы, в личке со мной, "
-    "чтобы не засорять чат. Кнопка ниже."
+    "чтобы не засорять чат: кнопка «Настроить»."
 )
 
 PRIVATE_COMMANDS = [
@@ -65,6 +66,7 @@ PRIVATE_COMMANDS = [
     BotCommand("add", "Добавить: /add Имя ДД.ММ"),
     BotCommand("remove", "Удалить"),
     BotCommand("groups", "Какую группу настраиваем"),
+    BotCommand("settings", "Настройки"),
     BotCommand("time", "Во сколько писать"),
     BotCommand("before", "За сколько дней напоминать"),
     BotCommand("help", "Что я умею"),
@@ -87,6 +89,23 @@ GREETINGS = [
 
 ADMIN = {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER}
 GONE = {ChatMemberStatus.LEFT, ChatMemberStatus.BANNED}
+ANONYMOUS_ADMIN = 1087968824  # the user Telegram shows for anonymous group admins
+
+MONTHS = ["янв", "фев", "мар", "апр", "ма", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
+
+BTN_NEXT, BTN_LIST, BTN_ADD, BTN_REMOVE, BTN_SETTINGS, BTN_GROUPS = (
+    "📅 Ближайшие", "📋 Все", "➕ Добавить", "🗑 Удалить", "⚙️ Настройки", "👥 Группы",
+)
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    [[BTN_NEXT, BTN_LIST], [BTN_ADD, BTN_REMOVE], [BTN_SETTINGS, BTN_GROUPS]],
+    resize_keyboard=True,
+    is_persistent=True,
+)
+GROUP_BUTTONS = InlineKeyboardMarkup(
+    [[InlineKeyboardButton("📅 Ближайшие", callback_data="next"), InlineKeyboardButton("📋 Все", callback_data="list")]]
+)
+TIME_CHOICES = ["00:00", "08:00", "09:00", "10:00", "12:00", "18:00"]
+BEFORE_CHOICES = [(0, "Не предупреждать"), (1, "За 1 день"), (3, "За 3 дня"), (7, "За неделю")]
 
 
 # --- storage -----------------------------------------------------------------
@@ -122,6 +141,10 @@ def connect() -> sqlite3.Connection:
         conn.execute("CREATE TABLE IF NOT EXISTS groups (chat_id INTEGER PRIMARY KEY, title TEXT)")
         # Which list a user is editing in private messages: their own chat id or a group's.
         conn.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, current_chat INTEGER)")
+        # Who set up which group, so /groups doesn't have to ask Telegram about every group the bot is in.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS admins (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (chat_id, user_id))"
+        )
         # Databases created by the first version lack the newer columns.
         for table, column in [("birthdays", "user_id INTEGER"), ("chats", "before_days INTEGER"), ("chats", "last_before TEXT")]:
             existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -168,6 +191,12 @@ def remember_group(conn: sqlite3.Connection, chat_id: int, title: str | None) ->
 def forget_group(conn: sqlite3.Connection, chat_id: int) -> None:
     """The bot left the group. Its birthdays stay, so adding the bot back restores them."""
     conn.execute("DELETE FROM groups WHERE chat_id = ?", (chat_id,))
+    conn.execute("DELETE FROM admins WHERE chat_id = ?", (chat_id,))
+
+
+def note_admin(conn: sqlite3.Connection, chat_id: int, user_id: int) -> None:
+    if user_id != ANONYMOUS_ADMIN:
+        conn.execute("INSERT OR IGNORE INTO admins (chat_id, user_id) VALUES (?, ?)", (chat_id, user_id))
 
 
 def group_title(conn: sqlite3.Connection, chat_id: int) -> str:
@@ -196,10 +225,15 @@ def parse_time(text: str) -> str:
 
 
 def parse_date(text: str) -> tuple[int, int, int | None]:
-    parts = text.split(".")
+    """14.03, 14/03, 14-03, 14 03, 14 марта, with an optional year: 14.03.1990, 14 марта 1990."""
+    parts = [p for p in re.split(r"[.\-/\s]+", text.strip().lower()) if p]
     if len(parts) not in (2, 3):
         raise ValueError
-    day, month = int(parts[0]), int(parts[1])
+    day = int(parts[0])
+    if parts[1].isdigit():
+        month = int(parts[1])
+    else:
+        month = next((i + 1 for i, prefix in enumerate(MONTHS) if parts[1].startswith(prefix)), 0)
     year = int(parts[2]) if len(parts) == 3 else None
     # 2000 is a leap year, so 29.02 without a year is accepted.
     dt.date(year or 2000, month, day)
@@ -320,8 +354,8 @@ def due_messages(conn: sqlite3.Connection, now: dt.datetime) -> list[tuple[int, 
     for n in range(1, MAX_BEFORE + 1):
         date = today + dt.timedelta(days=n)
         for chat_id, name, year, _ in birthdays_on(conn, date):
-            at, before, _, last_before = state.get(chat_id, defaults)
-            if before == n and last_before != today.isoformat() and hhmm >= at:
+            _, before, _, last_before = state.get(chat_id, defaults)
+            if before == n and last_before != today.isoformat() and hhmm >= BEFORE_AT:
                 ahead.setdefault(chat_id, (n, date, []))[2].append((name, year))
     for chat_id, (n, date, people) in ahead.items():
         out.append((chat_id, "before", heads_up(n, date, people)))
@@ -336,9 +370,27 @@ def upcoming(conn: sqlite3.Connection, chat_id: int, today: dt.date) -> list[tup
 
 
 def schedule_text(at: str, before: int) -> str:
+    text = f"Поздравляю в сам день в {at}"
     if before:
-        return f"за {before} {plural(before, 'день', 'дня', 'дней')} и в сам день, в {at}"
-    return f"в сам день, в {at}"
+        text += f", а за {before} {plural(before, 'день', 'дня', 'дней')} предупреждаю в {BEFORE_AT}"
+    return f"{text} ({TZ.key})."
+
+
+def settings_view(at: str, before: int) -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "⚙️ Настройки\n\n"
+        f"🎂 Поздравляю в сам день в {at}\n"
+        f"⏰ Заранее: {before_text(before)}{f', в {BEFORE_AT}' if before else ''}\n\n"
+        "Сверху время поздравления, снизу за сколько предупреждать.\n"
+        "Другое время: напишите /time 07:30"
+    )
+
+    def mark(selected: bool, label: str) -> str:
+        return f"✅ {label}" if selected else label
+
+    times = [InlineKeyboardButton(mark(t == at, t), callback_data=f"t:{t}") for t in TIME_CHOICES]
+    befores = [InlineKeyboardButton(mark(n == before, label), callback_data=f"b:{n}") for n, label in BEFORE_CHOICES]
+    return text, InlineKeyboardMarkup([times[:3], times[3:], befores[:2], befores[2:]])
 
 
 def list_text(
@@ -402,9 +454,12 @@ async def resolve(update: Update, context: ContextTypes.DEFAULT_TYPE, change: bo
     if not is_private(update):
         with db() as conn:
             remember_group(conn, chat.id, chat.title)
-        if change and not await sender_is_admin(update, context):
-            await say(update, "Это могут только админы группы, в личке со мной.", setup_markup(context, chat.id))
-            return None
+        if change:
+            if not await sender_is_admin(update, context):
+                await say(update, "Это могут только админы группы, в личке со мной.", setup_markup(context, chat.id))
+                return None
+            with db() as conn:
+                note_admin(conn, chat.id, user.id)
         return chat.id, ""
     with db() as conn:
         target = current_chat(conn, user.id)
@@ -434,16 +489,6 @@ def setup_markup(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> InlineKeyb
     )
 
 
-def private_markup(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("📅 Ближайшие", callback_data="next"), InlineKeyboardButton("📋 Все", callback_data="list")],
-            [InlineKeyboardButton("🗑 Удалить", callback_data="rm"), InlineKeyboardButton("👥 Группы", callback_data="groups")],
-            [InlineKeyboardButton("➕ Добавить меня в группу", url=f"https://t.me/{context.bot.username}?startgroup=add")],
-        ]
-    )
-
-
 # --- handlers ----------------------------------------------------------------
 
 
@@ -451,7 +496,7 @@ async def send_group_help(context: ContextTypes.DEFAULT_TYPE, chat_id: int, titl
     with db() as conn:
         remember_group(conn, chat_id, title)
         at, before = settings(conn, chat_id)
-    text = ("👋 Привет! " if hello else "") + GROUP_HELP.format(schedule=schedule_text(at, before), tz=TZ.key)
+    text = ("👋 Привет! " if hello else "") + GROUP_HELP.format(schedule=schedule_text(at, before))
     await context.bot.send_message(chat_id, text, reply_markup=setup_markup(context, chat_id))
 
 
@@ -460,8 +505,8 @@ async def private_help(update: Update, context: ContextTypes.DEFAULT_TYPE, targe
         at, before = settings(conn, target)
         title = group_title(conn, target)
     where = "ваш личный список, пишу сюда" if target == update.effective_user.id else f"группа «{title}»"
-    text = PRIVATE_HELP.format(where=where, schedule=schedule_text(at, before), tz=TZ.key)
-    await say(update, text, private_markup(context))
+    text = PRIVATE_HELP.format(where=where, schedule=schedule_text(at, before))
+    await say(update, text, MAIN_KEYBOARD)
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -495,6 +540,8 @@ async def choose(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: in
                 remember_group(conn, chat_id, chat.title)
     with db() as conn:
         set_current(conn, user.id, chat_id)
+        if chat_id != user.id:
+            note_admin(conn, chat_id, user.id)
     await private_help(update, context, chat_id)
 
 
@@ -504,7 +551,10 @@ async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     user = update.effective_user
     with db() as conn:
-        groups = conn.execute("SELECT chat_id, title FROM groups ORDER BY title").fetchall()
+        groups = conn.execute(
+            "SELECT g.chat_id, g.title FROM groups g JOIN admins a ON a.chat_id = g.chat_id WHERE a.user_id = ? ORDER BY g.title",
+            (user.id,),
+        ).fetchall()
         current = current_chat(conn, user.id)
     checks = await asyncio.gather(*(is_admin(context.bot, chat_id, user.id) for chat_id, _ in groups))
     mine = [(chat_id, title) for (chat_id, title), ok in zip(groups, checks, strict=True) if ok]
@@ -518,7 +568,7 @@ async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     text = (
         "Какой список настраиваем?"
         if mine
-        else "Пока нет групп, где есть я и где вы админ. Добавьте меня в группу кнопкой ниже, потом выберите её здесь."
+        else "Пока нет групп. Добавьте меня в группу кнопкой ниже, потом нажмите в группе «Настроить»."
     )
     await say(update, text, InlineKeyboardMarkup(buttons))
 
@@ -593,6 +643,10 @@ async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             header=header,
         )
         return
+    await say(update, save_birthday(chat_id, name, day, month, year, user_id), header=header)
+
+
+def save_birthday(chat_id: int, name: str, day: int, month: int, year: int | None, user_id: int | None) -> str:
     name = name[:MAX_NAME]
     with db() as conn:
         conn.execute(
@@ -602,7 +656,7 @@ async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             (chat_id, name, day, month, year, user_id),
         )
     days = (next_occurrence(day, month, today()) - today()).days
-    await say(update, f"Записал: {quiet(name)}, {day:02d}.{month:02d} ({in_days(days)})", header=header)
+    return f"✅ Записал: {quiet(name)}, {day:02d}.{month:02d} ({in_days(days)})"
 
 
 async def remove_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -610,7 +664,7 @@ async def remove_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not target:
         return
     chat_id, header = target
-    name = " ".join(context.args)
+    name = " ".join(context.args or [])
     if not name:
         await remove_picker(update, chat_id, header)
         return
@@ -643,7 +697,7 @@ async def show_list(update: Update, context: ContextTypes.DEFAULT_TYPE, limit: i
     empty = "Пока пусто. Добавьте: /add Имя ДД.ММ" if is_private(update) else "Пока пусто. Админы могут добавить дни рождения в личке со мной."
     with db() as conn:
         text = list_text(conn, chat_id, today(), limit=limit, empty=empty)
-    await say(update, text, header=header)
+    await say(update, text, None if is_private(update) else GROUP_BUTTONS, header=header)
 
 
 async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -652,6 +706,66 @@ async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def next_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await show_list(update, context, limit=5)
+
+
+async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    target = await resolve(update, context, change=False)
+    if not target:
+        return
+    chat_id, header = target
+    with db() as conn:
+        text, markup = settings_view(*settings(conn, chat_id))
+    await say(update, text, markup, header=header)
+
+
+async def start_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    target = await resolve(update, context, change=True)
+    if not target:
+        return
+    context.user_data["adding"] = {"step": "name"}
+    await say(
+        update,
+        "Как зовут именинника?\nМожно написать @ник, тогда я отмечу человека в поздравлении.",
+        header=target[1],
+    )
+
+
+BUTTONS = {
+    BTN_NEXT: next_cmd,
+    BTN_LIST: list_cmd,
+    BTN_ADD: start_add,
+    BTN_REMOVE: remove_cmd,
+    BTN_SETTINGS: settings_cmd,
+    BTN_GROUPS: groups_cmd,
+}
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Plain text in private messages: a keyboard button, or the next answer while adding a birthday."""
+    text = (update.effective_message.text or "").strip()
+    action = BUTTONS.get(text)
+    if action:
+        context.user_data.pop("adding", None)
+        await action(update, context)
+        return
+    adding = context.user_data.get("adding")
+    if not adding:
+        await say(update, "Нажмите кнопку внизу 👇", MAIN_KEYBOARD)
+        return
+    if adding["step"] == "name":
+        adding.update(step="date", name=text)
+        await say(update, "Когда день рождения? Например: 14.03 или 14 марта.\nС годом (14.03.1990) я посчитаю возраст.")
+        return
+    try:
+        day, month, year = parse_date(text)
+    except ValueError:
+        await say(update, "Не понял дату 🙈 Напишите так: 14.03, 14 марта или 14.03.1990")
+        return
+    context.user_data.pop("adding", None)
+    target = await resolve(update, context, change=True)
+    if target:
+        chat_id, header = target
+        await say(update, save_birthday(chat_id, adding["name"], day, month, year, None), MAIN_KEYBOARD, header=header)
 
 
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -666,6 +780,19 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await groups_cmd(update, context)
     elif data == "cancel":
         await query.edit_message_text("Ок, ничего не удаляю.")
+    elif data.startswith(("t:", "b:")):
+        target = await resolve(update, context, change=True)
+        if not target:
+            return
+        chat_id, header = target
+        with db() as conn:
+            if data.startswith("t:"):
+                set_setting(conn, chat_id, "remind_at", parse_time(data[2:]))
+            else:
+                set_setting(conn, chat_id, "before_days", min(max(int(data[2:]), 0), MAX_BEFORE))
+            text, markup = settings_view(*settings(conn, chat_id))
+        with contextlib.suppress(TelegramError):  # "message is not modified" when tapping the current choice
+            await query.edit_message_text(header + text, reply_markup=markup)
     elif data.startswith("use:") and is_private(update):
         await choose(update, context, int(data[4:]))
     elif data == "rm" or data.startswith("rm:"):
@@ -699,6 +826,9 @@ async def membership(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     elif change.old_chat_member.status in GONE:
         log.info("joined chat %s", chat.id)
         await send_group_help(context, chat.id, chat.title, hello=True)
+        if change.from_user:
+            with db() as conn:
+                note_admin(conn, chat.id, change.from_user.id)
     else:
         with db() as conn:
             remember_group(conn, chat.id, chat.title)
@@ -721,6 +851,7 @@ def migrate(conn: sqlite3.Connection, old: int, new: int) -> None:
     conn.execute("UPDATE OR IGNORE chats SET chat_id = ? WHERE chat_id = ?", (new, old))
     conn.execute("UPDATE OR IGNORE groups SET chat_id = ? WHERE chat_id = ?", (new, old))
     conn.execute("UPDATE users SET current_chat = ? WHERE current_chat = ?", (new, old))
+    conn.execute("UPDATE OR IGNORE admins SET chat_id = ? WHERE chat_id = ?", (new, old))
 
 
 async def send_due(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -756,9 +887,11 @@ def main() -> None:
     app.add_handler(CommandHandler("groups", groups_cmd))
     app.add_handler(CommandHandler("time", time_cmd))
     app.add_handler(CommandHandler("before", before_cmd))
+    app.add_handler(CommandHandler("settings", settings_cmd))
     app.add_handler(CallbackQueryHandler(button))
     app.add_handler(ChatMemberHandler(membership, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, migrate_chat))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, on_text))
     app.job_queue.run_repeating(send_due, interval=60, first=1)
     app.run_polling(allowed_updates=["message", "callback_query", "my_chat_member"])
 

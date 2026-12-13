@@ -10,6 +10,9 @@ from types import SimpleNamespace as NS
 tmp = tempfile.mkdtemp()
 os.environ["DB_PATH"] = os.path.join(tmp, "t.db")
 os.environ["REMIND_BEFORE_DAYS"] = "3"
+# Most checks below were written for one shared 09:00; the real defaults (00:00 and 10:00) are checked separately.
+os.environ["REMIND_AT"] = "09:00"
+os.environ["REMIND_BEFORE_AT"] = "09:00"
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 import bot  # noqa: E402
 
@@ -17,7 +20,11 @@ import bot  # noqa: E402
 assert bot.parse_date("14.03") == (14, 3, None)
 assert bot.parse_date("29.02") == (29, 2, None)
 assert bot.parse_date("01.12.1990") == (1, 12, 1990)
-for bad in ["32.01", "14-03", "29.02.2023", "1.1.3000", "abc"]:
+for text in ["14-03", "14/03", "14 03", "14 марта", " 14  Мар ", "14.03"]:
+    assert bot.parse_date(text) == (14, 3, None), text
+assert bot.parse_date("1 мая 1990") == (1, 5, 1990)
+assert bot.parse_date("31 декабря") == (31, 12, None)
+for bad in ["32.01", "29.02.2023", "1.1.3000", "abc", "14 бобра", "14", "31 февраля", "14.03.90"]:
     try:
         bot.parse_date(bad)
         raise AssertionError(bad)
@@ -147,20 +154,20 @@ class FakeBot:
         self.sent.append((chat_id, text))
 
 
-def fake(chat_id, user_id, chat_type="group", args=(), sender_chat=None):
+def fake(chat_id, user_id, chat_type="group", args=(), sender_chat=None, text=None, user_data=None):
     replies = []
 
     async def reply_text(text, **kwargs):
         replies.append(text)
 
-    message = NS(sender_chat=sender_chat, reply_text=reply_text, reply_to_message=None)
+    message = NS(sender_chat=sender_chat, reply_text=reply_text, reply_to_message=None, text=text)
     update = NS(
         effective_chat=NS(id=chat_id, type=chat_type, title="Семья"),
         effective_user=NS(id=user_id),
         effective_message=message,
         callback_query=None,
     )
-    return update, NS(bot=fake_bot, args=list(args)), replies
+    return update, NS(bot=fake_bot, args=list(args), user_data={} if user_data is None else user_data), replies
 
 
 fake_bot = FakeBot()
@@ -199,7 +206,7 @@ run(bot.help_cmd(u, c))
 assert bot.current_chat(conn, ADMIN_ID) == GROUP and "группа «Семья»" in r[0]
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", args=["Вася", "01.02"])
 run(bot.add_cmd(u, c))
-assert r[0].startswith("📍 Семья\nЗаписал: Вася, 01.02"), r
+assert r[0].startswith("📍 Семья\n✅ Записал: Вася, 01.02"), r
 assert conn.execute("SELECT name FROM birthdays WHERE chat_id = ?", (GROUP,)).fetchall() == [("Вася",)]
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", args=["10:15"])
 run(bot.time_cmd(u, c))
@@ -209,6 +216,47 @@ assert bot.settings(conn, GROUP)[0] == "10:15"
 u, c, r = fake(MEMBER_ID, MEMBER_ID, chat_type="private")
 run(bot.groups_cmd(u, c))
 assert r[0].startswith("Пока нет групп")
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private")
+run(bot.groups_cmd(u, c))
+assert r[0] == "Какой список настраиваем?"
+
+# settings buttons change the group's settings; a member's tap does nothing
+def tap(chat_id, user_id, data, chat_type="private"):
+    edits = []
+    u, c, r = fake(chat_id, user_id, chat_type=chat_type)
+
+    async def answer(*a, **k):
+        pass
+
+    async def edit_message_text(text, **kwargs):
+        edits.append(text)
+
+    u.callback_query = NS(data=data, answer=answer, edit_message_text=edit_message_text)
+    run(bot.button(u, c))
+    return edits, r
+
+
+edits, _ = tap(ADMIN_ID, ADMIN_ID, "t:00:00")
+assert bot.settings(conn, GROUP)[0] == "00:00" and "Поздравляю в сам день в 00:00" in edits[0]
+edits, _ = tap(ADMIN_ID, ADMIN_ID, "b:7")
+assert bot.settings(conn, GROUP)[1] == 7
+edits, r = tap(GROUP, MEMBER_ID, "b:0", chat_type="group")
+assert bot.settings(conn, GROUP)[1] == 7 and edits == [] and "только админы" in r[0]
+tap(ADMIN_ID, ADMIN_ID, "t:10:15")
+
+# guided add with the keyboard: name, then a date in words
+data = {}
+for text in ["➕ Добавить", "Бабушка", "завтра", "5 мая 1950"]:
+    u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text=text, user_data=data)
+    run(bot.on_text(u, c))
+assert conn.execute("SELECT day, month, year FROM birthdays WHERE chat_id = ? AND name = 'Бабушка'", (GROUP,)).fetchone() == (5, 5, 1950)
+assert data == {}
+# another button in the middle cancels adding
+data = {}
+for text in ["➕ Добавить", "📋 Все"]:
+    u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text=text, user_data=data)
+    run(bot.on_text(u, c))
+assert data == {} and "Вася" in r[0]
 
 # demoted -> falls back to the personal list instead of editing the group
 fake_bot.admins.clear()
@@ -223,7 +271,10 @@ NEW = -1009
 
 
 def joined(old, new):
-    return NS(my_chat_member=NS(chat=NS(id=GROUP, type="group", title="Семья"), old_chat_member=NS(status=old), new_chat_member=NS(status=new)))
+    return NS(my_chat_member=NS(
+        chat=NS(id=GROUP, type="group", title="Семья"), from_user=NS(id=ADMIN_ID),
+        old_chat_member=NS(status=old), new_chat_member=NS(status=new),
+    ))
 
 
 run(bot.membership(joined("left", "member"), NS(bot=fake_bot)))
@@ -233,9 +284,18 @@ assert conn.execute("SELECT count(*) FROM groups WHERE chat_id = ?", (GROUP,)).f
 bot.remember_group(conn, GROUP, "Семья")
 bot.set_current(conn, ADMIN_ID, GROUP)
 bot.migrate(conn, GROUP, NEW)
-assert conn.execute("SELECT name FROM birthdays WHERE chat_id = ?", (NEW,)).fetchall() == [("Вася",)]
+assert conn.execute("SELECT name FROM birthdays WHERE chat_id = ? ORDER BY name", (NEW,)).fetchall() == [("Бабушка",), ("Вася",)]
 assert bot.settings(conn, NEW)[0] == "10:15" and bot.group_title(conn, NEW) == "Семья"
 assert bot.current_chat(conn, ADMIN_ID) == NEW
+
+# --- real defaults: greeting at midnight, heads-up in the daytime -------------
+bot.BEFORE_AT = "10:00"
+conn.execute("INSERT INTO birthdays (chat_id, name, day, month, year) VALUES (3, 'Полночь', 20, 3, NULL)")
+conn.execute("INSERT INTO chats (chat_id, remind_at) VALUES (3, '00:00')")
+assert [k for c, k, _ in bot.due_messages(conn, at(3, 20, 0, 0)) if c == 3] == ["today"]
+assert [k for c, k, _ in bot.due_messages(conn, at(3, 17, 0, 0)) if c == 3] == []
+assert [k for c, k, _ in bot.due_messages(conn, at(3, 17, 10, 0)) if c == 3] == ["before"]
+assert bot.schedule_text("00:00", 3) == "Поздравляю в сам день в 00:00, а за 3 дня предупреждаю в 10:00 (Asia/Almaty)."
 
 # --- a database from the first version gets the new columns ------------------
 old_path = os.path.join(tmp, "old.db")
