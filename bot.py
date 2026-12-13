@@ -250,6 +250,18 @@ def parse_date(text: str) -> tuple[int, int, int | None]:
     return day, month, year
 
 
+def split_name_date(text: str) -> tuple[str, tuple[int, int, int | None]] | None:
+    """'Аня 14 марта', 'Бабушка 5.05.1950' -> (name, date); None if the text doesn't end with a date."""
+    words = text.split()
+    for n in (3, 2, 1):
+        if len(words) > n:
+            try:
+                return " ".join(words[:-n]), parse_date(" ".join(words[-n:]))
+            except ValueError:
+                continue
+    return None
+
+
 def occurrence(day: int, month: int, year: int) -> dt.date:
     """The date a birthday is celebrated in `year`: 29.02 people celebrate on 28.02 in non-leap years."""
     if (day, month) == (29, 2) and not calendar.isleap(year):
@@ -461,7 +473,7 @@ def greetings_view(custom: list[tuple[int, str]]) -> tuple[str, InlineKeyboardMa
 def person_view(rowid: int, name: str, text: str | None) -> tuple[str, InlineKeyboardMarkup]:
     back = InlineKeyboardButton("⬅️ Назад", callback_data="pp")
     if text:
-        view = f"👤 {quiet(name)}\n\nЕго или её поздравление:\n\n{text}"
+        view = f"👤 {quiet(name)}\n\nЛичное поздравление:\n\n{text}"
         buttons = [
             [InlineKeyboardButton("✏️ Изменить", callback_data=f"p+:{rowid}"), InlineKeyboardButton("🗑 Убрать", callback_data=f"p-:{rowid}")],
             [back],
@@ -735,6 +747,7 @@ async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
     text, rowid = save_birthday(chat_id, name, day, month, year, user_id)
+    context.user_data["last_added"] = rowid
     await say(update, text, personal_button(rowid) if is_private(update) else None, header=header)
 
 
@@ -863,6 +876,47 @@ async def save_greeting(update: Update, context: ContextTypes.DEFAULT_TYPE, text
     await say(update, view, markup)
 
 
+HINT = (
+    "Не понял 🙈\n\n"
+    "Чтобы добавить день рождения, напишите имя и дату одним сообщением, например: Аня 14 марта\n"
+    "Или нажмите ➕ Добавить. Кнопки открываются значком справа от поля ввода."
+)
+
+
+async def free_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    """Text that isn't a button: 'Аня 14 марта' adds a birthday; a bare date fixes the one just added."""
+    quick = split_name_date(text)
+    try:
+        bare = parse_date(text)
+    except ValueError:
+        bare = None
+    last = context.user_data.get("last_added")
+    if not quick and not (bare and last):
+        await say(update, HINT, MAIN_KEYBOARD)
+        return
+    target = await resolve(update, context, change=True)
+    if not target:
+        return
+    chat_id, header = target
+    if quick:
+        name, (day, month, year) = quick
+        reply, rowid = save_birthday(chat_id, name, day, month, year, None)
+        context.user_data["last_added"] = rowid
+        await say(update, reply, personal_button(rowid), header=header)
+        return
+    day, month, year = bare
+    with db() as conn:
+        row = conn.execute("SELECT name FROM birthdays WHERE rowid = ? AND chat_id = ?", (last, chat_id)).fetchone()
+        if row:
+            conn.execute("UPDATE birthdays SET day = ?, month = ?, year = ? WHERE rowid = ?", (day, month, year, last))
+    if not row:
+        context.user_data.pop("last_added", None)
+        await say(update, HINT, MAIN_KEYBOARD)
+        return
+    full = f"{day:02d}.{month:02d}" + (f".{year}" if year else "")
+    await say(update, f"✏️ Обновил: {quiet(row[0])}, {full}", header=header)
+
+
 BUTTONS = {
     BTN_NEXT: next_cmd,
     BTN_LIST: list_cmd,
@@ -888,7 +942,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     adding = context.user_data.get("adding")
     if not adding:
-        await say(update, "Нажмите кнопку внизу 👇", MAIN_KEYBOARD)
+        await free_text(update, context, text)
         return
     if adding["step"] == "name":
         adding.update(step="date", name=text)
@@ -904,6 +958,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if target:
         chat_id, header = target
         text, rowid = save_birthday(chat_id, adding["name"], day, month, year, None)
+        context.user_data["last_added"] = rowid
         await say(update, text, personal_button(rowid), header=header)
 
 

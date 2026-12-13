@@ -250,7 +250,7 @@ for text in ["➕ Добавить", "Бабушка", "завтра", "5 мая
     u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text=text, user_data=data)
     run(bot.on_text(u, c))
 assert conn.execute("SELECT day, month, year FROM birthdays WHERE chat_id = ? AND name = 'Бабушка'", (GROUP,)).fetchone() == (5, 5, 1950)
-assert data == {}
+assert "adding" not in data and "last_added" in data
 # another button in the middle cancels adding
 data = {}
 for text in ["➕ Добавить", "📋 Все"]:
@@ -318,6 +318,26 @@ assert conn.execute("SELECT greeting FROM birthdays WHERE rowid = ?", (katya,)).
 edits, r = tap(ADMIN_ID, ADMIN_ID, f"p-:{katya}")
 assert conn.execute("SELECT greeting FROM birthdays WHERE rowid = ?", (katya,)).fetchone() == (None,) and "Особого поздравления нет" in edits[0]
 
+# free text: "name date" adds, a bare date right after fixes it, anything else gets a hint
+assert bot.split_name_date("Аня 14 марта") == ("Аня", (14, 3, None))
+assert bot.split_name_date("Тётя Галя 5 мая 1950") == ("Тётя Галя", (5, 5, 1950))
+assert bot.split_name_date("Петя 14.03") == ("Петя", (14, 3, None))
+assert bot.split_name_date("14 марта") is None and bot.split_name_date("привет") is None
+data = {}
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="Тётя Галя 5 мая", user_data=data)
+run(bot.on_text(u, c))
+assert "Записал: Тётя Галя, 05.05" in r[0], r
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="5 мая 1960", user_data=data)
+run(bot.on_text(u, c))
+assert "Обновил: Тётя Галя, 05.05.1960" in r[0], r
+assert conn.execute("SELECT year FROM birthdays WHERE chat_id = ? AND name = 'Тётя Галя'", (GROUP,)).fetchone() == (1960,)
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="привет", user_data={})
+run(bot.on_text(u, c))
+assert r[0].startswith("Не понял")
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="5 мая", user_data={})
+run(bot.on_text(u, c))
+assert r[0].startswith("Не понял")  # a bare date with nothing just added
+
 # bot added -> welcome with a setup link; removed -> forgotten; group -> supergroup keeps everything
 NEW = -1009
 
@@ -336,7 +356,7 @@ assert conn.execute("SELECT count(*) FROM groups WHERE chat_id = ?", (GROUP,)).f
 bot.remember_group(conn, GROUP, "Семья")
 bot.set_current(conn, ADMIN_ID, GROUP)
 bot.migrate(conn, GROUP, NEW)
-assert conn.execute("SELECT name FROM birthdays WHERE chat_id = ? ORDER BY name", (NEW,)).fetchall() == [("Бабушка",), ("Вася",), ("Катя",)]
+assert conn.execute("SELECT name FROM birthdays WHERE chat_id = ? ORDER BY name", (NEW,)).fetchall() == [("Бабушка",), ("Вася",), ("Катя",), ("Тётя Галя",)]
 assert bot.settings(conn, NEW)[0] == "10:15" and bot.group_title(conn, NEW) == "Семья"
 assert bot.current_chat(conn, ADMIN_ID) == NEW
 assert [t for _, t in bot.custom_greetings(conn, NEW)] == ["Своё"]
