@@ -896,8 +896,20 @@ async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     original = message.reply_to_message
     replied = original.from_user if original else None
     as_channel = bool(original and original.sender_chat)  # posted as a channel: no person to tag
-    if original:
-        log.info("add as reply: author is_bot=%s, as_channel=%s", replied.is_bot if replied else None, as_channel)
+    external = getattr(message, "external_reply", None)
+    if not original and external is not None:
+        # Some clients send a reply as an "external reply" with only the original's origin.
+        origin = external.origin
+        replied = getattr(origin, "sender_user", None)
+        as_channel = getattr(origin, "type", "") in ("chat", "channel")
+    log.info(
+        "add: reply=%s external=%s origin=%s author_is_bot=%s as_channel=%s",
+        original is not None,
+        external is not None,
+        getattr(getattr(external, "origin", None), "type", None),
+        replied.is_bot if replied else None,
+        as_channel,
+    )
     if replied and (replied.is_bot or as_channel):
         replied = None
     try:
