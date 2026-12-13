@@ -54,9 +54,10 @@ log = logging.getLogger(__name__)
 PRIVATE_HELP = (
     "🎂 Я помню дни рождения и поздравляю с ними.\n\n"
     "Сейчас настраиваем: {where}.\n"
+    "Переключиться между группами и личным списком: 🔀 Сменить список\n"
     "{schedule}\n\n"
     "Пользуйтесь кнопками внизу 👇\n\n"
-    "Чтобы я поздравлял в группе: добавьте меня в группу (кнопка «👥 Группы»), "
+    "Чтобы я поздравлял в группе: добавьте меня в группу (кнопка «🔀 Сменить список»), "
     "нажмите там «Настроить» и возвращайтесь сюда."
 )
 
@@ -72,7 +73,7 @@ PRIVATE_COMMANDS = [
     BotCommand("list", "Все дни рождения"),
     BotCommand("add", "Добавить: /add Имя ДД.ММ"),
     BotCommand("remove", "Удалить"),
-    BotCommand("groups", "Какую группу настраиваем"),
+    BotCommand("groups", "Сменить список: группа или личный"),
     BotCommand("settings", "Настройки"),
     BotCommand("time", "Во сколько писать"),
     BotCommand("before", "За сколько дней напоминать"),
@@ -105,7 +106,7 @@ STRAY = " \t\n«»\"'“”„‘’`.,!?;:()"
 MONTHS = ["янв", "фев", "мар", "апр", "ма", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
 
 BTN_NEXT, BTN_LIST, BTN_ADD, BTN_REMOVE, BTN_SETTINGS, BTN_GROUPS = (
-    "📅 Ближайшие", "📋 Все", "➕ Добавить", "🗑 Удалить", "⚙️ Настройки", "👥 Группы",
+    "📅 Ближайшие", "📋 Все", "➕ Добавить", "🗑 Удалить", "⚙️ Настройки", "🔀 Сменить список",
 )
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [[BTN_NEXT, BTN_LIST], [BTN_ADD, BTN_REMOVE], [BTN_SETTINGS, BTN_GROUPS]],
@@ -978,6 +979,7 @@ BUTTONS = {
     BTN_REMOVE: remove_cmd,
     BTN_SETTINGS: settings_cmd,
     BTN_GROUPS: groups_cmd,
+    "👥 Группы": groups_cmd,  # older keyboards still on people's phones
 }
 
 
