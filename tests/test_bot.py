@@ -23,6 +23,7 @@ assert bot.parse_date("01.12.1990") == (1, 12, 1990)
 for text in ["14-03", "14/03", "14 03", "14 марта", " 14  Мар ", "14.03"]:
     assert bot.parse_date(text) == (14, 3, None), text
 assert bot.parse_date("1 мая 1990") == (1, 5, 1990)
+assert bot.parse_date("«5 мая 1960") == (5, 5, 1960) and bot.parse_date("«14.03»!") == (14, 3, None)
 assert bot.parse_date("31 декабря") == (31, 12, None)
 for bad in ["32.01", "29.02.2023", "1.1.3000", "abc", "14 бобра", "14", "31 февраля", "14.03.90"]:
     try:

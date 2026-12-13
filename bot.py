@@ -94,6 +94,9 @@ ADMIN = {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER}
 GONE = {ChatMemberStatus.LEFT, ChatMemberStatus.BANNED}
 ANONYMOUS_ADMIN = 1087968824  # the user Telegram shows for anonymous group admins
 
+# Quotes and punctuation people paste around dates and names, e.g. copying «5 мая» from a hint.
+STRAY = " \t\n«»\"'“”„‘’`.,!?;:()"
+
 MONTHS = ["янв", "фев", "мар", "апр", "ма", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
 
 BTN_NEXT, BTN_LIST, BTN_ADD, BTN_REMOVE, BTN_SETTINGS, BTN_GROUPS = (
@@ -234,7 +237,7 @@ def parse_time(text: str) -> str:
 
 def parse_date(text: str) -> tuple[int, int, int | None]:
     """14.03, 14/03, 14-03, 14 03, 14 марта, with an optional year: 14.03.1990, 14 марта 1990."""
-    parts = [p for p in re.split(r"[.\-/\s]+", text.strip().lower()) if p]
+    parts = [p for p in re.split(r"[.\-/\s]+", text.strip(STRAY).lower()) if p]
     if len(parts) not in (2, 3):
         raise ValueError
     day = int(parts[0])
@@ -931,6 +934,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Plain text in private messages: a keyboard button, or the next answer while adding a birthday."""
     text = (update.effective_message.text or "").strip()
     action = BUTTONS.get(text)
+    text = text.strip(STRAY)
     if action:
         context.user_data.pop("adding", None)
         context.user_data.pop("writing_greeting", None)
