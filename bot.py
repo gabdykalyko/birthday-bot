@@ -28,6 +28,8 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    PersistenceInput,
+    PicklePersistence,
     filters,
 )
 
@@ -42,6 +44,8 @@ MAX_GREETINGS = 20
 MAX_GREETING_LEN = 1000
 NAME_MARK = "ИМЯ"
 DB_PATH = os.environ.get("DB_PATH", "birthdays.db")
+# Conversation state (half-finished "add", "who was added last") survives restarts and deploys.
+STATE_PATH = os.environ.get("STATE_PATH", os.path.join(os.path.dirname(DB_PATH) or ".", "state.pickle"))
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -1157,7 +1161,18 @@ async def post_init(app: Application) -> None:
 
 def main() -> None:
     connect().close()
-    app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).post_init(post_init).build()
+    persistence = PicklePersistence(
+        STATE_PATH,
+        store_data=PersistenceInput(bot_data=False, chat_data=False, user_data=True, callback_data=False),
+        update_interval=10,
+    )
+    app = (
+        Application.builder()
+        .token(os.environ["TELEGRAM_BOT_TOKEN"])
+        .persistence(persistence)
+        .post_init(post_init)
+        .build()
+    )
     app.add_handler(CommandHandler(["start", "help"], help_cmd))
     app.add_handler(CommandHandler("add", add_cmd))
     app.add_handler(CommandHandler("remove", remove_cmd))
