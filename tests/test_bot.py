@@ -45,6 +45,7 @@ assert [bot.plural(n, "день", "дня", "дней") for n in (1, 2, 5, 11, 1
     "день", "дня", "дней", "дней", "дней", "день", "дня", "дней", "дней"
 ]
 assert bot.in_days(0) == "сегодня" and bot.in_days(1) == "завтра" and bot.in_days(3) == "через 3 дня"
+assert bot.human_date(24, 12) == "24 декабря" and bot.human_date(5, 5, 1960) == "5 мая 1960"
 assert bot.years(36) == "36 лет" and bot.years(21) == "21 год" and bot.years(42) == "42 года"
 assert bot.quiet("@anya") == "anya"
 assert bot.mention("<Аня>", None) == "&lt;Аня&gt;"
@@ -79,7 +80,7 @@ for seed in range(20):
 assert '<a href="tg://user?id=777">Другой</a>' in bot.greeting("Другой", None, 777, dt.date(2026, 3, 15))
 assert "исполняется" not in bot.greeting("Другой", None, None, dt.date(2026, 3, 15))
 up = bot.heads_up(3, dt.date(2026, 3, 14), [("@borya", None), ("Аня", 1990)])
-assert up.startswith("⏰ Через 3 дня, 14.03, день рождения: borya, Аня (исполнится 36 лет).") and "@" not in up, up
+assert up.startswith("⏰ Через 3 дня, 14 марта, день рождения: borya, Аня (исполнится 36 лет).") and "@" not in up, up
 
 # --- reminders ---------------------------------------------------------------
 # chat 1 at default 09:00 / 3 days ahead, chat 2 at 10:30 / 7 days ahead (so no heads-up for 14.03 on 11.03)
@@ -100,7 +101,7 @@ def mark(due, when):
 assert bot.due_messages(conn, at(3, 11, 8, 59)) == []
 due = bot.due_messages(conn, at(3, 11, 9, 0))
 assert kinds(due) == [(1, "before")], due
-assert "Аня" in due[0][2] and "14.03" in due[0][2]
+assert "Аня" in due[0][2] and "14 марта" in due[0][2]
 mark(due, at(3, 11, 9, 0))
 assert bot.due_messages(conn, at(3, 11, 9, 1)) == []
 
@@ -127,8 +128,8 @@ assert bot.settings(conn, 1) == ("09:00", 0) and bot.settings(conn, 2) == ("10:3
 
 # --- lists -------------------------------------------------------------------
 text = bot.list_text(conn, 1, dt.date(2026, 3, 15))
-assert text.splitlines()[0] == "15.03 · Другой · сегодня", text
-assert text.splitlines()[-1].startswith("14.03 · Аня, 37 лет · через"), text
+assert text.splitlines()[0] == "15 марта · Другой · сегодня", text
+assert text.splitlines()[-1].startswith("14 марта · Аня, 37 лет · через"), text
 assert len(bot.list_text(conn, 1, dt.date(2026, 3, 15), limit=1).splitlines()) == 2
 assert bot.list_text(conn, 99, dt.date(2026, 3, 15)).startswith("Пока пусто")
 
@@ -207,7 +208,7 @@ run(bot.help_cmd(u, c))
 assert bot.current_chat(conn, ADMIN_ID) == GROUP and "группа «Семья»" in r[0]
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", args=["Вася", "01.02"])
 run(bot.add_cmd(u, c))
-assert r[0].startswith("📍 Семья\n✅ Записал: Вася, 01.02"), r
+assert r[0].startswith("📍 Семья\n✅ Записал: Вася, 1 февраля"), r
 assert conn.execute("SELECT name FROM birthdays WHERE chat_id = ?", (GROUP,)).fetchall() == [("Вася",)]
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", args=["10:15"])
 run(bot.time_cmd(u, c))
@@ -328,10 +329,10 @@ assert bot.split_name_date("14 марта") is None and bot.split_name_date("п�
 data = {}
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="Тётя Галя 5 мая", user_data=data)
 run(bot.on_text(u, c))
-assert "Записал: Тётя Галя, 05.05" in r[0], r
+assert "Записал: Тётя Галя, 5 мая" in r[0], r
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="5 мая 1960", user_data=data)
 run(bot.on_text(u, c))
-assert "Обновил: Тётя Галя, 05.05.1960" in r[0], r
+assert "Обновил: Тётя Галя, 5 мая 1960" in r[0], r
 assert conn.execute("SELECT year FROM birthdays WHERE chat_id = ? AND name = 'Тётя Галя'", (GROUP,)).fetchone() == (1960,)
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="привет", user_data={})
 run(bot.on_text(u, c))
@@ -342,7 +343,7 @@ assert r[0].startswith("Не понял")  # a bare date with nothing just added
 
 # demo shows the nearest person's heads-up and greeting, no pings
 demo = bot.demo_messages(conn, GROUP, dt.date(2026, 5, 1))
-assert demo[0] == "👀 Пример: ближайший день рождения 05.05, Бабушка, Тётя Галя", demo
+assert demo[0] == "👀 Пример: ближайший день рождения 5 мая: Бабушка, Тётя Галя", demo
 assert "За 7 дней, в 09:00" in demo[1] and "Бабушка (исполнится 76 лет), Тётя Галя (исполнится 66 лет)" in demo[1], demo
 assert len(demo) == 4 and "🎂 Бабушка!\n\nСвоё\nСегодня исполняется 76 лет." in demo[2] and "В сам день, в 10:15" in demo[3]
 assert all("tg://" not in m for m in demo)

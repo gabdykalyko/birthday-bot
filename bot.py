@@ -294,6 +294,17 @@ def plural(n: int, one: str, few: str, many: str) -> str:
     return many
 
 
+MONTHS_GENITIVE = [
+    "января", "февраля", "марта", "апреля", "мая", "июня",
+    "июля", "августа", "сентября", "октября", "ноября", "декабря",
+]
+
+
+def human_date(day: int, month: int, year: int | None = None) -> str:
+    """24 декабря, 5 мая 1960."""
+    return f"{day} {MONTHS_GENITIVE[month - 1]}" + (f" {year}" if year else "")
+
+
 def in_days(n: int) -> str:
     if n == 0:
         return "сегодня"
@@ -377,7 +388,7 @@ def heads_up(days_ahead: int, date: dt.date, people: list[tuple[str, int | None]
         age = f" (исполнится {years(date.year - year)})" if year else ""
         who.append(f"{html.escape(quiet(name))}{age}")
     return (
-        f"⏰ {in_days(days_ahead).capitalize()}, {date:%d.%m}, день рождения: {', '.join(who)}.\n"
+        f"⏰ {in_days(days_ahead).capitalize()}, {human_date(date.day, date.month)}, день рождения: {', '.join(who)}.\n"
         "Самое время подумать о подарке 🎁"
     )
 
@@ -466,7 +477,7 @@ def demo_messages(conn: sqlite3.Connection, chat_id: int, today: dt.date, rng=ra
             (personal,) = conn.execute("SELECT greeting FROM birthdays WHERE rowid = ?", (rowid,)).fetchone()
             people.append((name, year, personal))
         names = ", ".join(html.escape(quiet(name)) for name, _, _ in people)
-        title = f"👀 Пример: ближайший день рождения {date:%d.%m}, {names}"
+        title = f"👀 Пример: ближайший день рождения {human_date(date.day, date.month)}: {names}"
     else:
         date, people = today, [("Аня", None, None)]
         title = "👀 Пример: в этом списке пока никого нет, показываю на Ане"
@@ -551,7 +562,7 @@ def list_text(
     lines = []
     for _, date, name, year in items[:limit]:
         age = f", {years(date.year - year)}" if year else ""
-        lines.append(f"{date:%d.%m} · {quiet(name)}{age} · {in_days((date - today).days)}")
+        lines.append(f"{human_date(date.day, date.month)} · {quiet(name)}{age} · {in_days((date - today).days)}")
     if limit and len(items) > limit:
         lines.append(f"…и ещё {len(items) - limit}, все: /list")
     return "\n".join(lines)
@@ -819,7 +830,7 @@ def save_birthday(chat_id: int, name: str, day: int, month: int, year: int | Non
             "SELECT rowid FROM birthdays WHERE chat_id = ? AND name = ? COLLATE NOCASE", (chat_id, name)
         ).fetchone()
     days = (next_occurrence(day, month, today()) - today()).days
-    return f"✅ Записал: {quiet(name)}, {day:02d}.{month:02d} ({in_days(days)})", rowid
+    return f"✅ Записал: {quiet(name)}, {human_date(day, month, year)} ({in_days(days)})", rowid
 
 
 async def remove_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -845,7 +856,7 @@ async def remove_picker(update: Update, chat_id: int, header: str) -> None:
         await say(update, "Пока пусто, удалять нечего.", header=header)
         return
     buttons = [
-        [InlineKeyboardButton(f"🗑 {quiet(name)} · {date:%d.%m}", callback_data=f"rm:{rowid}")]
+        [InlineKeyboardButton(f"🗑 {quiet(name)} · {human_date(date.day, date.month)}", callback_data=f"rm:{rowid}")]
         for rowid, date, name, _ in items[:90]
     ]
     buttons.append([InlineKeyboardButton("Отмена", callback_data="cancel")])
@@ -968,7 +979,7 @@ async def free_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: st
         context.user_data.pop("last_added", None)
         await say(update, HINT, MAIN_KEYBOARD)
         return
-    full = f"{day:02d}.{month:02d}" + (f".{year}" if year else "")
+    full = human_date(day, month, year)
     await say(update, f"✏️ Обновил: {quiet(row[0])}, {full}", header=header)
 
 
@@ -1119,7 +1130,7 @@ async def person_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data
             items = upcoming(conn, chat_id, today())
             marked = {r for (r,) in conn.execute("SELECT rowid FROM birthdays WHERE chat_id = ? AND greeting IS NOT NULL", (chat_id,))}
         buttons = [
-            [InlineKeyboardButton(f"{'✍️ ' if rowid in marked else ''}{quiet(name)} · {date:%d.%m}", callback_data=f"p:{rowid}")]
+            [InlineKeyboardButton(f"{'✍️ ' if rowid in marked else ''}{quiet(name)} · {human_date(date.day, date.month)}", callback_data=f"p:{rowid}")]
             for rowid, date, name, _ in items[:90]
         ]
         buttons.append([InlineKeyboardButton("⬅️ Назад", callback_data="g")])
