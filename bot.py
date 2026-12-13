@@ -139,6 +139,7 @@ def connect() -> sqlite3.Connection:
                    year    INTEGER,
                    user_id INTEGER,
                    greeting TEXT,
+                   username TEXT,
                    UNIQUE (chat_id, name COLLATE NOCASE)
                )"""
         )
@@ -164,7 +165,7 @@ def connect() -> sqlite3.Connection:
             "CREATE TABLE IF NOT EXISTS admins (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (chat_id, user_id))"
         )
         # Databases created by the first version lack the newer columns.
-        for table, column in [("birthdays", "user_id INTEGER"), ("chats", "before_days INTEGER"), ("chats", "last_before TEXT"), ("birthdays", "greeting TEXT")]:
+        for table, column in [("birthdays", "user_id INTEGER"), ("chats", "before_days INTEGER"), ("chats", "last_before TEXT"), ("birthdays", "greeting TEXT"), ("birthdays", "username TEXT")]:
             existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             if column.split()[0] not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
@@ -327,10 +328,16 @@ def quiet(name: str) -> str:
     return name.lstrip("@")
 
 
-def mention(name: str, user_id: int | None) -> str:
-    """HTML for a name that pings the person: a link by id, or a plain @username Telegram links by itself."""
+def mention(name: str, user_id: int | None, username: str | None = None) -> str:
+    """HTML for a name that pings the person.
+
+    A known account becomes a link on the name. A username can only ping when it's in the text, so it goes in
+    brackets after the name. A name typed as @username is left as is: Telegram links it by itself.
+    """
     if user_id:
         return f'<a href="tg://user?id={user_id}">{html.escape(name)}</a>'
+    if username:
+        return f"{html.escape(name)} (@{html.escape(username)})"
     return html.escape(name)
 
 
@@ -369,9 +376,10 @@ def greeting(
     rng=random,
     custom: list[str] | None = None,
     personal: str | None = None,
+    username: str | None = None,
 ) -> str:
     """The person's own text if they have one, else a random one of the chat's texts, else a built-in one."""
-    name_html = mention(name, user_id)
+    name_html = mention(name, user_id, username)
     if personal:
         text = fill(personal, name_html)
     elif custom:
@@ -415,8 +423,10 @@ def due_messages(conn: sqlite3.Connection, now: dt.datetime) -> list[tuple[int, 
         at, _, last_sent, _ = state.get(chat_id, defaults)
         if last_sent != today.isoformat() and hhmm >= at:
             custom = [text for _, text in custom_greetings(conn, chat_id)]
-            row = conn.execute("SELECT greeting FROM birthdays WHERE chat_id = ? AND name = ?", (chat_id, name)).fetchone()
-            text = greeting(name, year, user_id, today, custom=custom, personal=row and row[0])
+            personal, username = conn.execute(
+                "SELECT greeting, username FROM birthdays WHERE chat_id = ? AND name = ?", (chat_id, name)
+            ).fetchone()
+            text = greeting(name, year, user_id, today, custom=custom, personal=personal, username=username)
             todays.setdefault(chat_id, []).append(text)
     for chat_id, texts in todays.items():
         out.extend((chat_id, "today", text) for text in texts)

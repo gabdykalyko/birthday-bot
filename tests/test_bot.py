@@ -50,6 +50,8 @@ assert bot.years(36) == "36 лет" and bot.years(21) == "21 год" and bot.yea
 assert bot.quiet("@anya") == "anya"
 assert bot.mention("<Аня>", None) == "&lt;Аня&gt;"
 assert bot.mention("Аня", 42) == '<a href="tg://user?id=42">Аня</a>'
+assert bot.mention("Диана", None, "diana_k63") == "Диана (@diana_k63)"
+assert bot.mention("Диана", 7, "diana_k63") == '<a href="tg://user?id=7">Диана</a>'  # an account beats a username
 
 # --- dates -------------------------------------------------------------------
 assert bot.next_occurrence(14, 3, dt.date(2026, 3, 14)) == dt.date(2026, 3, 14)
@@ -460,6 +462,14 @@ assert conn.execute("SELECT name FROM birthdays WHERE chat_id = ? ORDER BY name"
 assert bot.settings(conn, NEW)[0] == "10:15" and bot.group_title(conn, NEW) == "Семья"
 assert bot.current_chat(conn, ADMIN_ID) == NEW
 assert [t for _, t in bot.custom_greetings(conn, NEW)] == ["Своё"]
+
+# a stored username pings in the greeting, but not in the heads-up or lists
+conn.execute("INSERT INTO birthdays (chat_id, name, day, month, username) VALUES (77, 'Диана', 24, 12, 'diana_k63')")
+due = bot.due_messages(conn, dt.datetime(2026, 12, 24, 9, 0, tzinfo=bot.TZ))
+assert any(c == 77 and k == "today" and "Диана (@diana_k63)" in t for c, k, t in due), due
+due = bot.due_messages(conn, dt.datetime(2026, 12, 21, 9, 0, tzinfo=bot.TZ))
+assert any(c == 77 and k == "before" and "@" not in t for c, k, t in due), due
+assert "@" not in bot.list_text(conn, 77, dt.date(2026, 12, 13))
 
 # --- real defaults: greeting at midnight, heads-up in the daytime -------------
 bot.BEFORE_AT = "10:00"
