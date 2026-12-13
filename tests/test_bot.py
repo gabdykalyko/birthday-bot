@@ -278,7 +278,7 @@ data = {}
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", user_data=data)
 u.callback_query = NS(data="g+", answer=lambda *a, **k: asyncio.sleep(0), edit_message_text=None)
 run(bot.button(u, c))
-assert data == {"writing_greeting": True} and "ИМЯ" in r[0]
+assert data == {"writing_greeting": {"person": None}} and "ИМЯ" in r[0]
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="ИМЯ, ты лучшая! 🎉", user_data=data)
 run(bot.on_text(u, c))
 assert data == {} and r[1] == "Аня, ты лучшая! 🎉", r
@@ -296,6 +296,27 @@ assert len(bot.custom_greetings(conn, GROUP)) == 1
 edits, r = tap(ADMIN_ID, ADMIN_ID, f"g-:{gid}")
 assert bot.custom_greetings(conn, GROUP) == [] and "стандартные" in edits[0]
 conn.execute("INSERT INTO greetings (chat_id, text) VALUES (?, 'Своё')", (GROUP,))
+
+# a personal greeting beats the chat's texts; only for that person
+assert bot.greeting("Аня", None, None, dt.date(2026, 3, 14), custom=["общее"], personal="ИМЯ, личное") == "Аня, личное"
+(katya,) = conn.execute("SELECT rowid FROM birthdays WHERE chat_id = ? AND name = 'Катя'", (GROUP,)).fetchone()
+edits, r = tap(ADMIN_ID, ADMIN_ID, "pp")
+assert "Для кого своё поздравление" in edits[0], edits
+data = {}
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", user_data=data)
+u.callback_query = NS(data=f"p+:{katya}", answer=lambda *a, **k: asyncio.sleep(0), edit_message_text=None)
+run(bot.button(u, c))
+assert data == {"writing_greeting": {"person": katya}} and "получит Катя" in r[0]
+u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="Катюша, ты чудо!", user_data=data)
+run(bot.on_text(u, c))
+assert r[1] == "🎂 Катя!\n\nКатюша, ты чудо!", r
+conn.execute("UPDATE chats SET last_sent = NULL WHERE chat_id = ?", (GROUP,))
+due = [t for chat, kind, t in bot.due_messages(conn, at(4, 1, 12, 0)) if chat == GROUP and kind == "today"]
+assert due == ["🎂 Катя!\n\nКатюша, ты чудо!"], due
+edits, r = tap(GROUP, MEMBER_ID, f"p-:{katya}", chat_type="group")
+assert conn.execute("SELECT greeting FROM birthdays WHERE rowid = ?", (katya,)).fetchone() == ("Катюша, ты чудо!",)
+edits, r = tap(ADMIN_ID, ADMIN_ID, f"p-:{katya}")
+assert conn.execute("SELECT greeting FROM birthdays WHERE rowid = ?", (katya,)).fetchone() == (None,) and "Особого поздравления нет" in edits[0]
 
 # bot added -> welcome with a setup link; removed -> forgotten; group -> supergroup keeps everything
 NEW = -1009
