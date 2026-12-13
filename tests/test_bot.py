@@ -435,10 +435,16 @@ conn.execute("DELETE FROM birthdays WHERE chat_id = ? AND name IN ('Олег', '
 
 # in the group an admin replies to someone's message with /add Name date -> tagged
 u, c, r = fake(GROUP, ADMIN_ID, args=["Дима", "28.12"])
-u.effective_message.reply_to_message = NS(from_user=NS(id=555, is_bot=False, full_name="Дима РМ"))
+u.effective_message.reply_to_message = NS(from_user=NS(id=555, is_bot=False, full_name="Дима РМ"), sender_chat=None)
 run(bot.add_cmd(u, c))
 assert conn.execute("SELECT user_id FROM birthdays WHERE chat_id = ? AND name = 'Дима'", (GROUP,)).fetchone() == (555,)
 conn.execute("DELETE FROM birthdays WHERE chat_id = ? AND name = 'Дима'", (GROUP,))
+# replying to a message posted as a channel can't tag anyone, and says so
+u, c, r = fake(GROUP, ADMIN_ID, args=["Настя", "6.06"])
+u.effective_message.reply_to_message = NS(from_user=NS(id=136817688, is_bot=True, full_name="Channel"), sender_chat=NS(id=-1009))
+run(bot.add_cmd(u, c))
+assert "от имени канала" in r[0] and conn.execute("SELECT user_id FROM birthdays WHERE chat_id = ? AND name = 'Настя'", (GROUP,)).fetchone() == (None,)
+conn.execute("DELETE FROM birthdays WHERE chat_id = ? AND name = 'Настя'", (GROUP,))
 
 # bot added -> welcome with a setup link; removed -> forgotten; group -> supergroup keeps everything
 NEW = -1009

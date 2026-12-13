@@ -893,8 +893,12 @@ async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id, header = target
     message = update.effective_message
     args = context.args
-    replied = message.reply_to_message.from_user if message.reply_to_message else None
-    if replied and replied.is_bot:
+    original = message.reply_to_message
+    replied = original.from_user if original else None
+    as_channel = bool(original and original.sender_chat)  # posted as a channel: no person to tag
+    if original:
+        log.info("add as reply: author is_bot=%s, as_channel=%s", replied.is_bot if replied else None, as_channel)
+    if replied and (replied.is_bot or as_channel):
         replied = None
     try:
         if not args:
@@ -916,6 +920,8 @@ async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     text, rowid = save_birthday(chat_id, name, day, month, year, user_id)
     context.user_data["last_added"] = rowid
+    if as_channel:
+        text += "\nОтметить в поздравлении не получится: это сообщение отправлено от имени канала, а не человека."
     await say(update, text, personal_button(rowid) if is_private(update) else None, header=header)
 
 
