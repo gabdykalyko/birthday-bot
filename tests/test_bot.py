@@ -191,15 +191,15 @@ assert conn.execute("SELECT count(*) FROM birthdays WHERE chat_id = ?", (GROUP,)
 
 # private messages start on the personal list
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private")
-assert run(bot.resolve(u, c, change=True)) == (ADMIN_ID, "")
+assert run(bot.resolve(u, c, change=True)) == (ADMIN_ID, bot.PERSONAL)
 
 # a member can't pick the group, even with a crafted deep link
 u, c, r = fake(MEMBER_ID, MEMBER_ID, chat_type="private", args=[f"g{GROUP}"])
 run(bot.help_cmd(u, c))
-assert "только её админы" in r[0] and bot.current_chat(conn, MEMBER_ID) == MEMBER_ID
+assert "Не вижу вас среди админов «Семья»" in r[0] and "анонимност" in r[0] and bot.current_chat(conn, MEMBER_ID) == MEMBER_ID
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private")
 run(bot.choose(u, c, -404))
-assert "только её админы" in r[0] and bot.current_chat(conn, ADMIN_ID) == ADMIN_ID
+assert "Не вижу вас среди админов" in r[0] and bot.current_chat(conn, ADMIN_ID) == ADMIN_ID
 
 # the admin picks the group via the deep link and adds a birthday to it from private messages
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", args=[f"g{GROUP}"])
@@ -222,17 +222,18 @@ run(bot.groups_cmd(u, c))
 assert r[0] == "Какой список настраиваем?"
 
 # settings buttons change the group's settings; a member's tap does nothing
-def tap(chat_id, user_id, data, chat_type="private"):
+def tap(chat_id, user_id, data, chat_type="private", message_text=None):
     edits = []
     u, c, r = fake(chat_id, user_id, chat_type=chat_type)
 
-    async def answer(*a, **k):
-        pass
+    async def answer(text=None, **k):
+        if text:
+            r.append(("alert", text))
 
     async def edit_message_text(text, **kwargs):
         edits.append(text)
 
-    u.callback_query = NS(data=data, answer=answer, edit_message_text=edit_message_text)
+    u.callback_query = NS(data=data, answer=answer, edit_message_text=edit_message_text, message=message_text)
     run(bot.button(u, c))
     return edits, r
 
@@ -348,6 +349,21 @@ assert all("tg://" not in m for m in demo)
 assert "никого нет" in bot.demo_messages(conn, 12345, dt.date(2026, 5, 1))[0]
 edits, r = tap(ADMIN_ID, ADMIN_ID, "demo")
 assert len(r) >= 3 and r[0].startswith("👀"), r
+
+# group Nearest/All: empty -> popup only; under a list -> edited in place; under the welcome -> one new message
+edits, r = tap(-555, MEMBER_ID, "next", chat_type="group")
+assert edits == [] and r == [("alert", "Пока пусто. Админы могут добавить дни рождения в личке со мной.")], r
+replies = []
+
+
+async def reply_under(text, **kwargs):
+    replies.append(text)
+
+
+edits, r = tap(GROUP, MEMBER_ID, "list", chat_type="group", message_text=NS(text="01.02 · Вася · через 50 дней", reply_text=reply_under))
+assert len(edits) == 1 and "Вася" in edits[0] and replies == [], (edits, replies)
+edits, r = tap(GROUP, MEMBER_ID, "next", chat_type="group", message_text=NS(text="👋 Привет! Я напоминаю о днях рождения в этой группе.", reply_text=reply_under))
+assert edits == [] and len(replies) == 1 and "Вася" in replies[0]
 
 # bot added -> welcome with a setup link; removed -> forgotten; group -> supergroup keeps everything
 NEW = -1009

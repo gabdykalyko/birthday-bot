@@ -96,7 +96,8 @@ GREETINGS = [
 
 ADMIN = {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER}
 GONE = {ChatMemberStatus.LEFT, ChatMemberStatus.BANNED}
-ANONYMOUS_ADMIN = 1087968824  # the user Telegram shows for anonymous group admins
+ANONYMOUS_ADMIN = 1087968824
+PERSONAL = "🙋 Личный список\n"  # the user Telegram shows for anonymous group admins
 
 # Quotes and punctuation people paste around dates and names, e.g. copying «5 мая» from a hint.
 STRAY = " \t\n«»\"'“”„‘’`.,!?;:()"
@@ -608,7 +609,7 @@ async def resolve(update: Update, context: ContextTypes.DEFAULT_TYPE, change: bo
         target = current_chat(conn, user.id)
         title = group_title(conn, target)
     if target == user.id:
-        return target, ""
+        return target, PERSONAL
     if await is_admin(context.bot, target, user.id):
         return target, f"📍 {title}\n"
     with db() as conn:
@@ -670,12 +671,25 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await private_help(update, context, target[0])
 
 
+def not_admin_text(title: str) -> str:
+    return (
+        f"Не вижу вас среди админов «{title}», а настраивать группу могут только админы.\n\n"
+        "Если вы админ с анонимностью (в группе у вас написано «Send anonymously» / «Отправить анонимно»), "
+        "Telegram прячет вас от меня. Можно:\n"
+        "• выключить вам анонимность в правах админа,\n"
+        "• или сделать меня админом группы, можно без единого права.\n\n"
+        "Пока что всё, что вы добавляете здесь, идёт в ваш личный список."
+    )
+
+
 async def choose(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
     """Make `chat_id` the list this user edits in private messages."""
     user = update.effective_user
     if chat_id != user.id:
         if not await is_admin(context.bot, chat_id, user.id):
-            await say(update, "Настраивать группу могут только её админы. Если вы админ, проверьте, что я всё ещё в группе.")
+            with db() as conn:
+                title = group_title(conn, chat_id)
+            await say(update, not_admin_text(title))
             return
         with contextlib.suppress(TelegramError):
             chat = await context.bot.get_chat(chat_id)
@@ -1006,6 +1020,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     data = query.data or ""
+    if data in ("next", "list") and not is_private(update):
+        await group_list_button(update, limit=5 if data == "next" else None)
+        return
     await query.answer()
     if data == "next":
         await show_list(update, context, limit=5)
@@ -1133,6 +1150,26 @@ async def person_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data
     text, markup = person_view(rowid, *row)
     with contextlib.suppress(TelegramError):
         await query.edit_message_text(header + text, reply_markup=markup)
+
+
+async def group_list_button(update: Update, limit: int | None) -> None:
+    """Nearest/All under a message in a group: a popup if empty, otherwise update the list in place."""
+    query = update.callback_query
+    chat = update.effective_chat
+    with db() as conn:
+        remember_group(conn, chat.id, chat.title)
+        text = list_text(conn, chat.id, today(), limit=limit, empty="")
+    if not text:
+        await query.answer("Пока пусто. Админы могут добавить дни рождения в личке со мной.", show_alert=True)
+        return
+    await query.answer()
+    message = query.message
+    if message and message.text and "Я напоминаю о днях рождения" in message.text:
+        # Pressed under the welcome: keep the welcome, post the list once.
+        await message.reply_text(text, reply_markup=GROUP_BUTTONS)
+        return
+    with contextlib.suppress(TelegramError):  # "message is not modified" when nothing changed
+        await query.edit_message_text(text, reply_markup=GROUP_BUTTONS)
 
 
 async def membership(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
