@@ -564,7 +564,7 @@ def list_text(
         age = f", {years(date.year - year)}" if year else ""
         lines.append(f"{human_date(date.day, date.month)} · {quiet(name)}{age} · {in_days((date - today).days)}")
     if limit and len(items) > limit:
-        lines.append(f"…и ещё {len(items) - limit}, все: /list")
+        lines.append(f"…и ещё {len(items) - limit}, нажмите 📋 Все")
     return "\n".join(lines)
 
 
