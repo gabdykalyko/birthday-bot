@@ -42,7 +42,15 @@ for bad in ["25:00", "10", "10:60", "aa:bb"]:
 
 # --- words -------------------------------------------------------------------
 assert [bot.plural(n, "день", "дня", "дней") for n in (1, 2, 5, 11, 12, 21, 22, 25, 111)] == [
-    "день", "дня", "дней", "дней", "дней", "день", "дня", "дней", "дней"
+    "день",
+    "дня",
+    "дней",
+    "дней",
+    "дней",
+    "день",
+    "дня",
+    "дней",
+    "дней",
 ]
 assert bot.in_days(0) == "сегодня" and bot.in_days(1) == "завтра" and bot.in_days(3) == "через 3 дня"
 assert bot.human_date(24, 12) == "24 декабря" and bot.human_date(5, 5, 1960) == "5 мая 1960"
@@ -87,6 +95,8 @@ assert up.startswith("⏰ Через 3 дня, 14 марта, день рожд�
 # --- reminders ---------------------------------------------------------------
 # chat 1 at default 09:00 / 3 days ahead, chat 2 at 10:30 / 7 days ahead (so no heads-up for 14.03 on 11.03)
 conn.execute("INSERT INTO chats (chat_id, remind_at, before_days) VALUES (2, '10:30', 7)")
+
+
 def at(m, d, h, mi):
     return dt.datetime(2026, m, d, h, mi, tzinfo=bot.TZ)
 
@@ -126,7 +136,11 @@ assert kinds(bot.due_messages(conn, dt.datetime(2027, 3, 14, 15, 0, tzinfo=bot.T
 bot.set_setting(conn, 1, "before_days", 0)
 bot.set_setting(conn, 1, "last_before", None)
 assert bot.due_messages(conn, at(3, 11, 9, 0)) == []
-assert bot.settings(conn, 1) == ("09:00", 0) and bot.settings(conn, 2) == ("10:30", 7) and bot.settings(conn, 99) == ("09:00", 3)
+assert (
+    bot.settings(conn, 1) == ("09:00", 0)
+    and bot.settings(conn, 2) == ("10:30", 7)
+    and bot.settings(conn, 99) == ("09:00", 3)
+)
 
 # --- lists -------------------------------------------------------------------
 text = bot.list_text(conn, 1, dt.date(2026, 3, 15))
@@ -199,7 +213,11 @@ assert run(bot.resolve(u, c, change=True)) == (ADMIN_ID, bot.PERSONAL)
 # a member can't pick the group, even with a crafted deep link
 u, c, r = fake(MEMBER_ID, MEMBER_ID, chat_type="private", args=[f"g{GROUP}"])
 run(bot.help_cmd(u, c))
-assert "Не вижу вас среди админов «Семья»" in r[0] and "анонимност" in r[0] and bot.current_chat(conn, MEMBER_ID) == MEMBER_ID
+assert (
+    "Не вижу вас среди админов «Семья»" in r[0]
+    and "анонимност" in r[0]
+    and bot.current_chat(conn, MEMBER_ID) == MEMBER_ID
+)
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private")
 run(bot.choose(u, c, -404))
 assert "Не вижу вас среди админов" in r[0] and bot.current_chat(conn, ADMIN_ID) == ADMIN_ID
@@ -224,6 +242,7 @@ u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private")
 run(bot.groups_cmd(u, c))
 assert r[0] == "Какой список настраиваем?"
 
+
 # settings buttons change the group's settings; a member's tap does nothing
 def tap(chat_id, user_id, data, chat_type="private", message_text=None):
     edits = []
@@ -239,8 +258,13 @@ def tap(chat_id, user_id, data, chat_type="private", message_text=None):
     async def edit_message_reply_markup(markup=None):
         pass
 
-    u.callback_query = NS(data=data, answer=answer, edit_message_text=edit_message_text, message=message_text,
-                          edit_message_reply_markup=edit_message_reply_markup)
+    u.callback_query = NS(
+        data=data,
+        answer=answer,
+        edit_message_text=edit_message_text,
+        message=message_text,
+        edit_message_reply_markup=edit_message_reply_markup,
+    )
     run(bot.button(u, c))
     return edits, r
 
@@ -258,7 +282,9 @@ data = {}
 for text in ["➕ Добавить", "Бабушка", "завтра", "5 мая 1950"]:
     u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text=text, user_data=data)
     run(bot.on_text(u, c))
-assert conn.execute("SELECT day, month, year FROM birthdays WHERE chat_id = ? AND name = 'Бабушка'", (GROUP,)).fetchone() == (5, 5, 1950)
+assert conn.execute(
+    "SELECT day, month, year FROM birthdays WHERE chat_id = ? AND name = 'Бабушка'", (GROUP,)
+).fetchone() == (5, 5, 1950)
 assert "adding" not in data and "last_added" in data
 # another button in the middle cancels adding
 data = {}
@@ -278,7 +304,10 @@ fake_bot.admins.add((GROUP, ADMIN_ID))
 # custom greetings: ИМЯ is replaced, otherwise the name goes first; HTML in the text is escaped
 assert bot.fill("ИМЯ, с днём рождения!", "<b>x</b>") == "<b>x</b>, с днём рождения!"
 assert bot.fill("Счастья <3", "Аня") == "🎂 Аня!\n\nСчастья &lt;3"
-assert bot.greeting("Аня", 1990, None, dt.date(2026, 3, 14), custom=["Ура, ИМЯ!"]) == "Ура, Аня!\nСегодня исполняется 36 лет."
+assert (
+    bot.greeting("Аня", 1990, None, dt.date(2026, 3, 14), custom=["Ура, ИМЯ!"])
+    == "Ура, Аня!\nСегодня исполняется 36 лет."
+)
 
 bot.set_current(conn, ADMIN_ID, GROUP)  # the demotion check above switched them to their own list
 edits, r = tap(ADMIN_ID, ADMIN_ID, "g")
@@ -325,7 +354,10 @@ assert due == ["🎂 Катя!\n\nКатюша, ты чудо!"], due
 edits, r = tap(GROUP, MEMBER_ID, f"p-:{katya}", chat_type="group")
 assert conn.execute("SELECT greeting FROM birthdays WHERE rowid = ?", (katya,)).fetchone() == ("Катюша, ты чудо!",)
 edits, r = tap(ADMIN_ID, ADMIN_ID, f"p-:{katya}")
-assert conn.execute("SELECT greeting FROM birthdays WHERE rowid = ?", (katya,)).fetchone() == (None,) and "Особого поздравления нет" in edits[0]
+assert (
+    conn.execute("SELECT greeting FROM birthdays WHERE rowid = ?", (katya,)).fetchone() == (None,)
+    and "Особого поздравления нет" in edits[0]
+)
 
 # free text: "name date" adds, a bare date right after fixes it, anything else gets a hint
 assert bot.split_name_date("Аня 14 марта") == ("Аня", (14, 3, None))
@@ -339,7 +371,9 @@ assert "Записал: Тётя Галя, 5 мая" in r[0], r
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="5 мая 1960", user_data=data)
 run(bot.on_text(u, c))
 assert "Обновил: Тётя Галя, 5 мая 1960" in r[0], r
-assert conn.execute("SELECT year FROM birthdays WHERE chat_id = ? AND name = 'Тётя Галя'", (GROUP,)).fetchone() == (1960,)
+assert conn.execute("SELECT year FROM birthdays WHERE chat_id = ? AND name = 'Тётя Галя'", (GROUP,)).fetchone() == (
+    1960,
+)
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="привет", user_data={})
 run(bot.on_text(u, c))
 assert r[0].startswith("Не понял")
@@ -351,7 +385,11 @@ assert r[0].startswith("Не понял")  # a bare date with nothing just added
 demo = bot.demo_messages(conn, GROUP, dt.date(2026, 5, 1))
 assert demo[0] == "👀 Пример: ближайший день рождения 5 мая: Бабушка, Тётя Галя", demo
 assert "За 7 дней, в 09:00" in demo[1] and "Бабушка (исполнится 76 лет), Тётя Галя (исполнится 66 лет)" in demo[1], demo
-assert len(demo) == 4 and "🎂 Бабушка!\n\nСвоё\nСегодня исполняется 76 лет." in demo[2] and "В сам день, в 10:15" in demo[3]
+assert (
+    len(demo) == 4
+    and "🎂 Бабушка!\n\nСвоё\nСегодня исполняется 76 лет." in demo[2]
+    and "В сам день, в 10:15" in demo[3]
+)
 assert all("tg://" not in m for m in demo)
 assert "никого нет" in bot.demo_messages(conn, 12345, dt.date(2026, 5, 1))[0]
 edits, r = tap(ADMIN_ID, ADMIN_ID, "demo")
@@ -367,9 +405,21 @@ async def reply_under(text, **kwargs):
     replies.append(text)
 
 
-edits, r = tap(GROUP, MEMBER_ID, "list", chat_type="group", message_text=NS(text="01.02 · Вася · через 50 дней", reply_text=reply_under))
+edits, r = tap(
+    GROUP,
+    MEMBER_ID,
+    "list",
+    chat_type="group",
+    message_text=NS(text="01.02 · Вася · через 50 дней", reply_text=reply_under),
+)
 assert len(edits) == 1 and "Вася" in edits[0] and replies == [], (edits, replies)
-edits, r = tap(GROUP, MEMBER_ID, "next", chat_type="group", message_text=NS(text="👋 Привет! Я напоминаю о днях рождения в этой группе.", reply_text=reply_under))
+edits, r = tap(
+    GROUP,
+    MEMBER_ID,
+    "next",
+    chat_type="group",
+    message_text=NS(text="👋 Привет! Я напоминаю о днях рождения в этой группе.", reply_text=reply_under),
+)
 assert edits == [] and len(replies) == 1 and "Вася" in replies[0]
 
 # members add themselves: from the profile birthday or by typing; not members can't; no duplicates
@@ -405,20 +455,26 @@ u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="30 декабря 
 u.effective_user.full_name = "Олег РМ"
 run(bot.on_text(u, c))
 assert "Записал вас в «Семья»: 30 декабря 1995" in r[0] and "self_reg" not in data, r
-assert conn.execute("SELECT name, day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, ADMIN_ID)).fetchall() == [("Олег РМ", 30, 12, 1995)]
+assert conn.execute(
+    "SELECT name, day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, ADMIN_ID)
+).fetchall() == [("Олег РМ", 30, 12, 1995)]
 # again with another date -> the same row is updated, even if they changed their Telegram name
 data = {"self_reg": GROUP}
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="31.12", user_data=data)
 u.effective_user.full_name = "Олег"
 run(bot.on_text(u, c))
-assert conn.execute("SELECT name, day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, ADMIN_ID)).fetchall() == [("Олег РМ", 31, 12, 1995)]  # a date without a year keeps the known year
+assert conn.execute(
+    "SELECT name, day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, ADMIN_ID)
+).fetchall() == [("Олег РМ", 31, 12, 1995)]  # a date without a year keeps the known year
 
 # a profile birthday is offered with a one-tap confirmation
 u, c, r = fake(MEMBER_ID, MEMBER_ID, chat_type="private", args=[f"me{GROUP}"])
 run(bot.help_cmd(u, c))
 assert "указано: 30 декабря" in r[0], r
 edits, r = tap(MEMBER_ID, MEMBER_ID, f"me+:{GROUP}:30:12:0")
-assert conn.execute("SELECT day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, MEMBER_ID)).fetchone() == (30, 12, None)
+assert conn.execute(
+    "SELECT day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, MEMBER_ID)
+).fetchone() == (30, 12, None)
 conn.execute("DELETE FROM birthdays WHERE user_id IN (?, ?)", (ADMIN_ID, MEMBER_ID))
 
 # a typed entry "Олег" 30.12 gets the tag when Oleg adds himself with the same date, no duplicate
@@ -427,7 +483,9 @@ data = {"self_reg": GROUP}
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", text="30.12.1995", user_data=data)
 u.effective_user.full_name = "Олег РМ"
 run(bot.on_text(u, c))
-assert conn.execute("SELECT name, year, user_id FROM birthdays WHERE chat_id = ? AND month = 12 AND day = 30", (GROUP,)).fetchall() == [("Олег", 1995, ADMIN_ID)]
+assert conn.execute(
+    "SELECT name, year, user_id FROM birthdays WHERE chat_id = ? AND month = 12 AND day = 30", (GROUP,)
+).fetchall() == [("Олег", 1995, ADMIN_ID)]
 assert bot.manual_entry(conn, GROUP, "Олег РМ", 30, 12) is None  # already tagged
 conn.execute("INSERT INTO birthdays (chat_id, name, day, month) VALUES (?, 'Настя', 6, 6)", (GROUP,))
 assert bot.manual_entry(conn, GROUP, "Анастасия", 6, 6) is not None  # the only untagged one that day
@@ -445,9 +503,13 @@ assert conn.execute("SELECT user_id FROM birthdays WHERE chat_id = ? AND name = 
 conn.execute("DELETE FROM birthdays WHERE chat_id = ? AND name = 'Дима'", (GROUP,))
 # replying to a message posted as a channel can't tag anyone, and says so
 u, c, r = fake(GROUP, ADMIN_ID, args=["Настя", "6.06"])
-u.effective_message.reply_to_message = NS(from_user=NS(id=136817688, is_bot=True, full_name="Channel"), sender_chat=NS(id=-1009))
+u.effective_message.reply_to_message = NS(
+    from_user=NS(id=136817688, is_bot=True, full_name="Channel"), sender_chat=NS(id=-1009)
+)
 run(bot.add_cmd(u, c))
-assert "от имени канала" in r[0] and conn.execute("SELECT user_id FROM birthdays WHERE chat_id = ? AND name = 'Настя'", (GROUP,)).fetchone() == (None,)
+assert "от имени канала" in r[0] and conn.execute(
+    "SELECT user_id FROM birthdays WHERE chat_id = ? AND name = 'Настя'", (GROUP,)
+).fetchone() == (None,)
 conn.execute("DELETE FROM birthdays WHERE chat_id = ? AND name = 'Настя'", (GROUP,))
 
 # bot added -> welcome with a setup link; removed -> forgotten; group -> supergroup keeps everything
@@ -455,10 +517,14 @@ NEW = -1009
 
 
 def joined(old, new):
-    return NS(my_chat_member=NS(
-        chat=NS(id=GROUP, type="group", title="Семья"), from_user=NS(id=ADMIN_ID),
-        old_chat_member=NS(status=old), new_chat_member=NS(status=new),
-    ))
+    return NS(
+        my_chat_member=NS(
+            chat=NS(id=GROUP, type="group", title="Семья"),
+            from_user=NS(id=ADMIN_ID),
+            old_chat_member=NS(status=old),
+            new_chat_member=NS(status=new),
+        )
+    )
 
 
 run(bot.membership(joined("left", "member"), NS(bot=fake_bot)))
@@ -468,7 +534,12 @@ assert conn.execute("SELECT count(*) FROM groups WHERE chat_id = ?", (GROUP,)).f
 bot.remember_group(conn, GROUP, "Семья")
 bot.set_current(conn, ADMIN_ID, GROUP)
 bot.migrate(conn, GROUP, NEW)
-assert conn.execute("SELECT name FROM birthdays WHERE chat_id = ? ORDER BY name", (NEW,)).fetchall() == [("Бабушка",), ("Вася",), ("Катя",), ("Тётя Галя",)]
+assert conn.execute("SELECT name FROM birthdays WHERE chat_id = ? ORDER BY name", (NEW,)).fetchall() == [
+    ("Бабушка",),
+    ("Вася",),
+    ("Катя",),
+    ("Тётя Галя",),
+]
 assert bot.settings(conn, NEW)[0] == "10:15" and bot.group_title(conn, NEW) == "Семья"
 assert bot.current_chat(conn, ADMIN_ID) == NEW
 assert [t for _, t in bot.custom_greetings(conn, NEW)] == ["Своё"]
@@ -493,7 +564,9 @@ assert bot.schedule_text("00:00", 3) == "Поздравляю в сам день
 # --- a database from the first version gets the new columns ------------------
 old_path = os.path.join(tmp, "old.db")
 old = sqlite3.connect(old_path)
-old.execute("CREATE TABLE birthdays (chat_id INTEGER NOT NULL, name TEXT NOT NULL, day INTEGER NOT NULL, month INTEGER NOT NULL, year INTEGER, UNIQUE (chat_id, name COLLATE NOCASE))")
+old.execute(
+    "CREATE TABLE birthdays (chat_id INTEGER NOT NULL, name TEXT NOT NULL, day INTEGER NOT NULL, month INTEGER NOT NULL, year INTEGER, UNIQUE (chat_id, name COLLATE NOCASE))"
+)
 old.execute("CREATE TABLE chats (chat_id INTEGER PRIMARY KEY, remind_at TEXT, last_sent TEXT)")
 old.execute("INSERT INTO birthdays VALUES (5, 'Старый', 1, 1, NULL)")
 old.commit()
@@ -503,4 +576,16 @@ with bot.db() as migrated:
     assert migrated.execute("SELECT name, user_id FROM birthdays").fetchall() == [("Старый", None)]
     assert bot.settings(migrated, 5) == ("09:00", 3)
 
+# --- sentry is off unless SENTRY_DSN is set -----------------------------------
+os.environ.pop("SENTRY_DSN", None)
+assert bot.init_sentry() is False
+os.environ["SENTRY_DSN"] = "https://key@o0.ingest.sentry.io/1"
+assert bot.init_sentry() is True
+os.environ.pop("SENTRY_DSN")
+
 print("ok")
+
+
+def test_all_checks_ran():
+    # The checks above run at import time (a failed assert is a collection error); pytest needs one test to report.
+    assert True
