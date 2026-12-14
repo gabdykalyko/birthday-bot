@@ -36,7 +36,7 @@ docker build -t birthday-bot .
 docker run -d --restart=always -e TELEGRAM_BOT_TOKEN=... -v birthday-data:/data birthday-bot
 ```
 
-Настройки (env): `TELEGRAM_BOT_TOKEN` (обязательно), `BOT_TZ` (`Asia/Almaty`), `REMIND_AT` (`00:00`, время поздравления), `REMIND_BEFORE_AT` (`10:00`, время предупреждения), `REMIND_BEFORE_DAYS` (`3`), `DB_PATH` (`/data/birthdays.db` в Docker).
+Настройки (env): `TELEGRAM_BOT_TOKEN` (обязательно), `BOT_TZ` (`Asia/Almaty`), `REMIND_AT` (`00:00`, время поздравления), `REMIND_BEFORE_AT` (`10:00`, время предупреждения), `REMIND_BEFORE_DAYS` (`3`), `DB_PATH` (`/data/birthdays.db` в Docker), `SENTRY_DSN` (необязательно; пусто — Sentry выключен).
 
 Старая база (первая версия) подхватывается сама: недостающие колонки добавляются при старте.
 

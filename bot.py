@@ -10,6 +10,7 @@ import re
 import sqlite3
 from zoneinfo import ZoneInfo
 
+import sentry_sdk
 from telegram import (
     BotCommand,
     BotCommandScopeAllGroupChats,
@@ -107,7 +108,12 @@ STRAY = " \t\n«»\"'“”„‘’`.,!?;:()"
 MONTHS = ["янв", "фев", "мар", "апр", "ма", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
 
 BTN_NEXT, BTN_LIST, BTN_ADD, BTN_REMOVE, BTN_SETTINGS, BTN_GROUPS = (
-    "📅 Ближайшие", "📋 Все", "➕ Добавить", "🗑 Удалить", "⚙️ Настройки", "🔀 Сменить список",
+    "📅 Ближайшие",
+    "📋 Все",
+    "➕ Добавить",
+    "🗑 Удалить",
+    "⚙️ Настройки",
+    "🔀 Сменить список",
 )
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [[BTN_NEXT, BTN_LIST], [BTN_ADD, BTN_REMOVE], [BTN_SETTINGS, BTN_GROUPS]],
@@ -165,7 +171,13 @@ def connect() -> sqlite3.Connection:
             "CREATE TABLE IF NOT EXISTS admins (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (chat_id, user_id))"
         )
         # Databases created by the first version lack the newer columns.
-        for table, column in [("birthdays", "user_id INTEGER"), ("chats", "before_days INTEGER"), ("chats", "last_before TEXT"), ("birthdays", "greeting TEXT"), ("birthdays", "username TEXT")]:
+        for table, column in [
+            ("birthdays", "user_id INTEGER"),
+            ("chats", "before_days INTEGER"),
+            ("chats", "last_before TEXT"),
+            ("birthdays", "greeting TEXT"),
+            ("birthdays", "username TEXT"),
+        ]:
             existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             if column.split()[0] not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
@@ -297,8 +309,18 @@ def plural(n: int, one: str, few: str, many: str) -> str:
 
 
 MONTHS_GENITIVE = [
-    "января", "февраля", "марта", "апреля", "мая", "июня",
-    "июля", "августа", "сентября", "октября", "ноября", "декабря",
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
 ]
 
 
@@ -516,7 +538,8 @@ def greetings_view(custom: list[tuple[int, str]]) -> tuple[str, InlineKeyboardMa
     if custom:
         lines = [f"{i}. {short(text)}" for i, (_, text) in enumerate(custom, 1)]
         text = (
-            "✍️ Ваши поздравления. Каждый раз беру случайное из них:\n\n" + "\n".join(lines)
+            "✍️ Ваши поздравления. Каждый раз беру случайное из них:\n\n"
+            + "\n".join(lines)
             + "\n\nУдалите все, и вернутся стандартные."
         )
     else:
@@ -539,7 +562,10 @@ def person_view(rowid: int, name: str, text: str | None) -> tuple[str, InlineKey
     if text:
         view = f"👤 {quiet(name)}\n\nЛичное поздравление:\n\n{text}"
         buttons = [
-            [InlineKeyboardButton("✏️ Изменить", callback_data=f"p+:{rowid}"), InlineKeyboardButton("🗑 Убрать", callback_data=f"p-:{rowid}")],
+            [
+                InlineKeyboardButton("✏️ Изменить", callback_data=f"p+:{rowid}"),
+                InlineKeyboardButton("🗑 Убрать", callback_data=f"p-:{rowid}"),
+            ],
             [back],
         ]
     else:
@@ -650,9 +676,20 @@ async def resolve(update: Update, context: ContextTypes.DEFAULT_TYPE, change: bo
 def setup_markup(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("🎂 Добавить мой день рождения", url=f"https://t.me/{context.bot.username}?start=me{chat_id}")],
-            [InlineKeyboardButton("📅 Ближайшие", callback_data="next"), InlineKeyboardButton("📋 Все", callback_data="list")],
-            [InlineKeyboardButton("⚙️ Настроить (для админов)", url=f"https://t.me/{context.bot.username}?start=g{chat_id}")],
+            [
+                InlineKeyboardButton(
+                    "🎂 Добавить мой день рождения", url=f"https://t.me/{context.bot.username}?start=me{chat_id}"
+                )
+            ],
+            [
+                InlineKeyboardButton("📅 Ближайшие", callback_data="next"),
+                InlineKeyboardButton("📋 Все", callback_data="list"),
+            ],
+            [
+                InlineKeyboardButton(
+                    "⚙️ Настроить (для админов)", url=f"https://t.me/{context.bot.username}?start=g{chat_id}"
+                )
+            ],
         ]
     )
 
@@ -660,7 +697,9 @@ def setup_markup(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> InlineKeyb
 # --- handlers ----------------------------------------------------------------
 
 
-async def send_group_help(context: ContextTypes.DEFAULT_TYPE, chat_id: int, title: str | None, hello: bool = False) -> None:
+async def send_group_help(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int, title: str | None, hello: bool = False
+) -> None:
     with db() as conn:
         remember_group(conn, chat_id, title)
         at, before = settings(conn, chat_id)
@@ -738,7 +777,11 @@ async def self_register(update: Update, context: ContextTypes.DEFAULT_TYPE, chat
         y = birthdate.year or 0
         markup = InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton("✅ Да, записать", callback_data=f"me+:{chat_id}:{birthdate.day}:{birthdate.month}:{y}")],
+                [
+                    InlineKeyboardButton(
+                        "✅ Да, записать", callback_data=f"me+:{chat_id}:{birthdate.day}:{birthdate.month}:{y}"
+                    )
+                ],
                 [InlineKeyboardButton("✏️ Другая дата", callback_data=f"me?:{chat_id}")],
             ]
         )
@@ -764,7 +807,8 @@ def manual_entry(conn: sqlite3.Connection, chat_id: int, full_name: str, day: in
     """
     first = (full_name.split() or [""])[0].lower()
     rows = conn.execute(
-        "SELECT rowid, name FROM birthdays WHERE chat_id = ? AND day = ? AND month = ? AND user_id IS NULL", (chat_id, day, month)
+        "SELECT rowid, name FROM birthdays WHERE chat_id = ? AND day = ? AND month = ? AND user_id IS NULL",
+        (chat_id, day, month),
     ).fetchall()
     for rowid, name in rows:
         words = quiet(name).lower().split()
@@ -775,7 +819,9 @@ def manual_entry(conn: sqlite3.Connection, chat_id: int, full_name: str, day: in
     return None
 
 
-async def save_self(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, day: int, month: int, year: int | None) -> None:
+async def save_self(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, day: int, month: int, year: int | None
+) -> None:
     user = update.effective_user
     with db() as conn:
         title = group_title(conn, chat_id)
@@ -784,7 +830,9 @@ async def save_self(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id:
         return
     with db() as conn:
         # Someone may have added this person already under another name: update that entry instead of a duplicate.
-        row = conn.execute("SELECT rowid FROM birthdays WHERE chat_id = ? AND user_id = ?", (chat_id, user.id)).fetchone()
+        row = conn.execute(
+            "SELECT rowid FROM birthdays WHERE chat_id = ? AND user_id = ?", (chat_id, user.id)
+        ).fetchone()
         if not row:
             row = manual_entry(conn, chat_id, user.full_name, day, month)
         if row:
@@ -839,9 +887,14 @@ async def groups_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     def mark(chat_id: int) -> str:
         return "✅ " if chat_id == current else ""
 
-    buttons = [[InlineKeyboardButton(f"{mark(chat_id)}👥 {title or 'Группа'}", callback_data=f"use:{chat_id}")] for chat_id, title in mine]
+    buttons = [
+        [InlineKeyboardButton(f"{mark(chat_id)}👥 {title or 'Группа'}", callback_data=f"use:{chat_id}")]
+        for chat_id, title in mine
+    ]
     buttons.append([InlineKeyboardButton(f"{mark(user.id)}🙋 Мой личный список", callback_data=f"use:{user.id}")])
-    buttons.append([InlineKeyboardButton("➕ Добавить меня в группу", url=f"https://t.me/{context.bot.username}?startgroup=add")])
+    buttons.append(
+        [InlineKeyboardButton("➕ Добавить меня в группу", url=f"https://t.me/{context.bot.username}?startgroup=add")]
+    )
     text = (
         "Какой список настраиваем?"
         if mine
@@ -889,7 +942,11 @@ async def before_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     with db() as conn:
         set_setting(conn, chat_id, "before_days", before)
-    text = f"Готово, буду напоминать {before_text(before)}" if before else "Готово, заранее не напоминаю, только поздравляю в сам день"
+    text = (
+        f"Готово, буду напоминать {before_text(before)}"
+        if before
+        else "Готово, заранее не напоминаю, только поздравляю в сам день"
+    )
     await say(update, text, header=header)
 
 
@@ -944,7 +1001,9 @@ async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await say(update, text, personal_button(rowid) if is_private(update) else None, header=header)
 
 
-def save_birthday(chat_id: int, name: str, day: int, month: int, year: int | None, user_id: int | None) -> tuple[str, int]:
+def save_birthday(
+    chat_id: int, name: str, day: int, month: int, year: int | None, user_id: int | None
+) -> tuple[str, int]:
     name = name[:MAX_NAME]
     with db() as conn:
         conn.execute(
@@ -995,7 +1054,11 @@ async def show_list(update: Update, context: ContextTypes.DEFAULT_TYPE, limit: i
     if not target:
         return
     chat_id, header = target
-    empty = "Пока пусто. Добавьте: /add Имя ДД.ММ" if is_private(update) else "Пока пусто. Админы могут добавить дни рождения в личке со мной."
+    empty = (
+        "Пока пусто. Добавьте: /add Имя ДД.ММ"
+        if is_private(update)
+        else "Пока пусто. Админы могут добавить дни рождения в личке со мной."
+    )
     with db() as conn:
         text = list_text(conn, chat_id, today(), limit=limit, empty=empty)
     await say(update, text, None if is_private(update) else GROUP_BUTTONS, header=header)
@@ -1031,7 +1094,9 @@ async def start_add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
-async def save_greeting(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, person: int | None = None) -> None:
+async def save_greeting(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, person: int | None = None
+) -> None:
     target = await resolve(update, context, change=True)
     if not target:
         return
@@ -1046,7 +1111,9 @@ async def save_greeting(update: Update, context: ContextTypes.DEFAULT_TYPE, text
         return
     if person is not None:
         with db() as conn:
-            row = conn.execute("SELECT name FROM birthdays WHERE rowid = ? AND chat_id = ?", (person, chat_id)).fetchone()
+            row = conn.execute(
+                "SELECT name FROM birthdays WHERE rowid = ? AND chat_id = ?", (person, chat_id)
+            ).fetchone()
             if row:
                 conn.execute("UPDATE birthdays SET greeting = ? WHERE rowid = ?", (text, person))
         if not row:
@@ -1059,7 +1126,11 @@ async def save_greeting(update: Update, context: ContextTypes.DEFAULT_TYPE, text
         return
     with db() as conn:
         if len(custom_greetings(conn, chat_id)) >= MAX_GREETINGS:
-            await say(update, f"Уже {MAX_GREETINGS} поздравлений, это максимум. Удалите какое-нибудь в ⚙️ Настройках.", header=header)
+            await say(
+                update,
+                f"Уже {MAX_GREETINGS} поздравлений, это максимум. Удалите какое-нибудь в ⚙️ Настройках.",
+                header=header,
+            )
             return
         conn.execute("INSERT INTO greetings (chat_id, text) VALUES (?, ?)", (chat_id, text))
         custom = custom_greetings(conn, chat_id)
@@ -1150,7 +1221,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if adding["step"] == "name":
         adding.update(step="date", name=text)
-        await say(update, "Когда день рождения? Например: 14.03 или 14 марта.\nС годом (14.03.1990) я посчитаю возраст.")
+        await say(
+            update, "Когда день рождения? Например: 14.03 или 14 марта.\nС годом (14.03.1990) я посчитаю возраст."
+        )
         return
     try:
         day, month, year = parse_date(text)
@@ -1227,7 +1300,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         rowid = int(data[3:])
         with db() as conn:
-            row = conn.execute("SELECT name FROM birthdays WHERE rowid = ? AND chat_id = ?", (rowid, chat_id)).fetchone()
+            row = conn.execute(
+                "SELECT name FROM birthdays WHERE rowid = ? AND chat_id = ?", (rowid, chat_id)
+            ).fetchone()
             if row:
                 conn.execute("DELETE FROM birthdays WHERE rowid = ?", (rowid,))
         await query.edit_message_text(
@@ -1274,9 +1349,19 @@ async def person_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data
     if data == "pp":
         with db() as conn:
             items = upcoming(conn, chat_id, today())
-            marked = {r for (r,) in conn.execute("SELECT rowid FROM birthdays WHERE chat_id = ? AND greeting IS NOT NULL", (chat_id,))}
+            marked = {
+                r
+                for (r,) in conn.execute(
+                    "SELECT rowid FROM birthdays WHERE chat_id = ? AND greeting IS NOT NULL", (chat_id,)
+                )
+            }
         buttons = [
-            [InlineKeyboardButton(f"{'✍️ ' if rowid in marked else ''}{quiet(name)} · {human_date(date.day, date.month)}", callback_data=f"p:{rowid}")]
+            [
+                InlineKeyboardButton(
+                    f"{'✍️ ' if rowid in marked else ''}{quiet(name)} · {human_date(date.day, date.month)}",
+                    callback_data=f"p:{rowid}",
+                )
+            ]
             for rowid, date, name, _ in items[:90]
         ]
         buttons.append([InlineKeyboardButton("⬅️ Назад", callback_data="g")])
@@ -1286,7 +1371,9 @@ async def person_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data
         return
     rowid = int(data.split(":")[1])
     with db() as conn:
-        row = conn.execute("SELECT name, greeting FROM birthdays WHERE rowid = ? AND chat_id = ?", (rowid, chat_id)).fetchone()
+        row = conn.execute(
+            "SELECT name, greeting FROM birthdays WHERE rowid = ? AND chat_id = ?", (rowid, chat_id)
+        ).fetchone()
         if row and data.startswith("p-:"):
             conn.execute("UPDATE birthdays SET greeting = NULL WHERE rowid = ?", (rowid,))
             row = (row[0], None)
@@ -1395,7 +1482,17 @@ async def post_init(app: Application) -> None:
     await app.bot.set_my_commands(GROUP_COMMANDS, scope=BotCommandScopeAllGroupChats())
 
 
+def init_sentry() -> bool:
+    """Error reporting is on only when SENTRY_DSN is set; log errors reach Sentry through its logging integration."""
+    dsn = os.environ.get("SENTRY_DSN", "").strip()
+    if not dsn:
+        return False
+    sentry_sdk.init(dsn=dsn)
+    return True
+
+
 def main() -> None:
+    init_sentry()
     connect().close()
     persistence = PicklePersistence(
         STATE_PATH,
