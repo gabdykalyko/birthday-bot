@@ -1,0 +1,17 @@
+# Coolify (Docker Compose build pack) runs the image that GitHub Actions built and pushed to GHCR
+# (.github/workflows/image.yml). There is no build: section, so nothing is built on the server.
+# Coolify passes its environment variables (TELEGRAM_BOT_TOKEN, SENTRY_DSN, ...) through its .env file.
+services:
+  bot:
+    image: ghcr.io/gabdykalyko/birthday-bot:main
+    restart: unless-stopped
+    mem_limit: 128m
+    mem_reservation: 64m
+    volumes:
+      - data:/data
+
+volumes:
+  # The volume Coolify created when the bot was a Dockerfile app (SQLite and state.pickle). Never rename it.
+  data:
+    external: true
+    name: mlkro0oda0m02vcxvp8lkhmu-birthday-data

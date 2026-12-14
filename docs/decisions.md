@@ -9,5 +9,5 @@
 - **Тесты — один скрипт с assert'ами** + обёртка для pytest; логику не дробили.
 - **PTB 22.x, Python 3.13, закреплённые версии в requirements.txt**; обновления через Dependabot.
 - **Sentry по `SENTRY_DSN`**, ошибки из логов уходят автоматически; без DSN выключен.
-- **Память: лимит 128m** в Coolify (пик около 50 MB).
-- **Образ собирается в Actions, а не на сервере** (стандарт hokage-ops §3). Coolify тянет тег `:main`, а не `:<sha>`: токен деплоя в GitHub только с правом deploy и не может менять тег в настройках приложения. Каждый образ всё равно лежит и под `:<sha>`, коммит виден в метке `org.opencontainers.image.revision`.
+- **Память: `mem_limit: 128m`** в `docker-compose.yaml` (пик около 50 MB).
+- **Образ собирается в Actions, а не на сервере** (стандарт hokage-ops §3). Приложение в Coolify стало Docker Compose, а не Docker Image: Coolify 4.7 не переводит Git-приложение в Docker Image, а новое приложение потеряло бы переменные и volume. Coolify тянет тег `:main`, а не `:<sha>`: токен деплоя в GitHub только с правом deploy и не может менять тег в настройках приложения. Каждый образ всё равно лежит и под `:<sha>`, коммит виден в метке `org.opencontainers.image.revision`.
