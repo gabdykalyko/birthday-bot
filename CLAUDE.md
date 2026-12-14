@@ -19,10 +19,10 @@ ruff check . && ruff format --check . && pytest
 `tests/test_bot.py` — скрипт с assert'ами на уровне модуля (поддельный бот, временная БД); pytest импортирует его и считает одним тестом.
 
 ## Деплой
-Образ собирает GitHub Actions (`.github/workflows/image.yml`) после зелёного CI на `main` и кладёт в GHCR: `ghcr.io/gabdykalyko/birthday-bot:<sha>` и `:main`. Потом workflow вызывает деплой Coolify, и Coolify только скачивает `:main` (тип приложения Docker Image), на сервере ничего не собирается. Откат: Actions → Image → Run workflow с `sha` прошлого коммита. Volume на `/data` (SQLite и `state.pickle`). Не терять volume. Проверка: `ssh hokage docker ps` (контейнер с `birthday-data`), логи — polling без ошибок.
+Образ собирает GitHub Actions (`.github/workflows/image.yml`) после зелёного CI на `main` и кладёт в GHCR: `ghcr.io/gabdykalyko/birthday-bot:<sha>` и `:main`. Потом workflow вызывает деплой Coolify, и Coolify только скачивает `:main` (тип приложения Docker Compose, в `docker-compose.yaml` нет `build:`), на сервере ничего не собирается. Откат: Actions → Image → Run workflow с `sha` прошлого коммита. Volume на `/data` (SQLite и `state.pickle`). Не терять volume. Проверка: `ssh hokage docker ps` (контейнер с `birthday-data`), логи — polling без ошибок.
 
 ## Процесс
 Только через PR: ветка → CI (ruff, pytest, docker build) зелёный → squash-merge. В `main` напрямую не пушим. Dependabot — раз в неделю, группами.
 
 ## Ресурсы
-Без compose: лимит памяти 128m задан в Coolify (Resources → Memory limit).
+Лимит памяти `mem_limit: 128m` в `docker-compose.yaml`. Volume подключён как external с прежним именем, переименовывать его нельзя.
