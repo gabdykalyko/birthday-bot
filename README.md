@@ -29,7 +29,7 @@ Telegram-бот: хранит дни рождения для каждого ча
 
 ## Запуск
 
-Деплоится через Coolify на hokage.dev (Dockerfile, volume на `/data`).
+Образ собирается в GitHub Actions и публикуется в GHCR (`ghcr.io/gabdykalyko/birthday-bot`), Coolify на hokage.dev только скачивает его и запускает с volume на `/data`.
 
 ```sh
 docker build -t birthday-bot .
