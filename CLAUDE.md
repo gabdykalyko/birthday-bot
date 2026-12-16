@@ -18,6 +18,9 @@ ruff check . && ruff format --check . && pytest
 ```
 `tests/test_bot.py` — скрипт с assert'ами на уровне модуля (поддельный бот, временная БД); pytest импортирует его и считает одним тестом.
 
+## Зависимости
+Прямые — в `requirements.in` и `requirements-dev.in`. `requirements.txt` и `requirements-dev.txt` — lock-файлы с хешами, руками их не правим, а пересобираем под Python 3.13: `pip-compile --generate-hashes --strip-extras --allow-unsafe requirements.in` (и так же для `requirements-dev.in`). В CI `pip-audit` проверяет `requirements.txt`.
+
 ## Деплой
 Образ собирает GitHub Actions (`.github/workflows/image.yml`) после зелёного CI на `main` и кладёт в GHCR: `ghcr.io/gabdykalyko/birthday-bot:<sha>` и `:main`. Потом workflow вызывает деплой Coolify, и Coolify только скачивает `:main` (тип приложения Docker Compose, в `docker-compose.yaml` нет `build:`), на сервере ничего не собирается. Откат: Actions → Image → Run workflow с `sha` прошлого коммита. Volume на `/data` (SQLite и `state.pickle`). Не терять volume. Проверка: `ssh hokage docker ps` (контейнер с `birthday-data`), логи — polling без ошибок.
 

@@ -1,5 +1,6 @@
 import asyncio
 import calendar
+import collections
 import contextlib
 import datetime as dt
 import html
@@ -8,9 +9,11 @@ import os
 import random
 import re
 import sqlite3
+import time
 from zoneinfo import ZoneInfo
 
 import sentry_sdk
+from sentry_sdk.integrations.httpx import HttpxIntegration
 from telegram import (
     BotCommand,
     BotCommandScopeAllGroupChats,
@@ -21,9 +24,11 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
-from telegram.error import TelegramError
+from telegram.error import BadRequest, ChatMigrated, Forbidden, TelegramError
 from telegram.ext import (
+    AIORateLimiter,
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     ChatMemberHandler,
     CommandHandler,
@@ -31,6 +36,7 @@ from telegram.ext import (
     MessageHandler,
     PersistenceInput,
     PicklePersistence,
+    TypeHandler,
     filters,
 )
 
@@ -43,6 +49,11 @@ MAX_BEFORE = 30
 MAX_NAME = 64
 MAX_GREETINGS = 20
 MAX_GREETING_LEN = 1000
+MAX_BIRTHDAYS = 500  # per list: plenty for a family or a team, and a flood can't bloat the database
+# Telegram refuses messages over 4096 characters; leave room for the "📍 Group" header.
+MAX_TEXT = 3800
+# Updates one user may send within the window; the rest are ignored until the window frees up.
+FLOOD_LIMIT, FLOOD_WINDOW = 30, 60.0
 NAME_MARK = "ИМЯ"
 DB_PATH = os.environ.get("DB_PATH", "birthdays.db")
 # Conversation state (half-finished "add", "who was added last") survives restarts and deploys.
@@ -146,6 +157,7 @@ def connect() -> sqlite3.Connection:
                    user_id INTEGER,
                    greeting TEXT,
                    username TEXT,
+                   self_added INTEGER NOT NULL DEFAULT 0,
                    UNIQUE (chat_id, name COLLATE NOCASE)
                )"""
         )
@@ -177,6 +189,8 @@ def connect() -> sqlite3.Connection:
             ("chats", "last_before TEXT"),
             ("birthdays", "greeting TEXT"),
             ("birthdays", "username TEXT"),
+            # 1 when the person added themselves: only such entries may have their date changed by self-registration.
+            ("birthdays", "self_added INTEGER NOT NULL DEFAULT 0"),
         ]:
             existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             if column.split()[0] not in existing:
@@ -204,8 +218,13 @@ def settings(conn: sqlite3.Connection, chat_id: int) -> tuple[str, int]:
     return at or DEFAULT_REMIND_AT, DEFAULT_BEFORE if before is None else before
 
 
+SETTING_COLUMNS = frozenset({"remind_at", "before_days", "last_sent", "last_before"})
+
+
 def set_setting(conn: sqlite3.Connection, chat_id: int, column: str, value) -> None:
-    assert column in {"remind_at", "before_days", "last_sent", "last_before"}
+    # The column name goes into the SQL text, so it must be one of ours; an assert would vanish under python -O.
+    if column not in SETTING_COLUMNS:
+        raise ValueError(f"unknown setting {column!r}")
     conn.execute(
         f"INSERT INTO chats (chat_id, {column}) VALUES (?, ?) ON CONFLICT (chat_id) DO UPDATE SET {column} = excluded.{column}",
         (chat_id, value),
@@ -266,6 +285,11 @@ def parse_date(text: str) -> tuple[int, int, int | None]:
     else:
         month = next((i + 1 for i, prefix in enumerate(MONTHS) if parts[1].startswith(prefix)), 0)
     year = int(parts[2]) if len(parts) == 3 else None
+    return check_date(day, month, year)
+
+
+def check_date(day: int, month: int, year: int | None) -> tuple[int, int, int | None]:
+    """The date as is if it's a real birthday, else ValueError. Also for dates that come back in button data."""
     # 2000 is a leap year, so 29.02 without a year is accepted.
     dt.date(year or 2000, month, day)
     if year is not None and not 1900 <= year <= dt.date.today().year:
@@ -592,17 +616,38 @@ def list_text(
     today: dt.date,
     limit: int | None = None,
     empty: str = "Пока пусто. Добавьте: /add Имя ДД.ММ",
+    max_len: int | None = MAX_TEXT,
 ) -> str:
+    """The list nearest first. With max_len it fits one message, ending with "…и ещё N"; without it, send it with chunks()."""
     items = upcoming(conn, chat_id, today)
     if not items:
         return empty
-    lines = []
+    lines: list[str] = []
+    size = 0
     for _, date, name, year in items[:limit]:
         age = f", {years(date.year - year)}" if year else ""
-        lines.append(f"{human_date(date.day, date.month)} · {quiet(name)}{age} · {in_days((date - today).days)}")
-    if limit and len(items) > limit:
-        lines.append(f"…и ещё {len(items) - limit}, нажмите 📋 Все")
+        line = f"{human_date(date.day, date.month)} · {quiet(name)}{age} · {in_days((date - today).days)}"
+        if max_len and size + len(line) + 1 > max_len - 60:  # 60: room for the "…и ещё N" line
+            break  # Telegram won't send a longer message; say how many are left instead
+        lines.append(line)
+        size += len(line) + 1
+    rest = len(items) - len(lines)
+    if rest and limit and len(lines) == limit:
+        lines.append(f"…и ещё {rest}, нажмите 📋 Все")
+    elif rest:
+        lines.append(f"…и ещё {rest}, не помещаются в одно сообщение")
     return "\n".join(lines)
+
+
+def chunks(text: str, size: int = MAX_TEXT) -> list[str]:
+    """Text split at line breaks into pieces Telegram will send."""
+    out: list[str] = []
+    for line in text.split("\n"):
+        if out and len(out[-1]) + 1 + len(line) <= size:
+            out[-1] += "\n" + line
+        else:
+            out.append(line[:size])
+    return out
 
 
 # --- who may do what ---------------------------------------------------------
@@ -742,7 +787,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def not_admin_text(title: str) -> str:
     return (
-        f"Не вижу вас среди админов «{title}», а настраивать группу могут только админы.\n\n"
+        f"Не вижу вас среди админов {title}, а настраивать группу могут только админы.\n\n"
         "Если вы админ с анонимностью (в группе у вас написано «Send anonymously» / «Отправить анонимно»), "
         "Telegram прячет вас от меня. Можно:\n"
         "• выключить вам анонимность в правах админа,\n"
@@ -759,14 +804,18 @@ async def is_member(bot, chat_id: int, user_id: int) -> bool:
     return member.status not in GONE
 
 
+# Said without the group's title: whoever isn't in the group shouldn't learn its name by guessing ids.
+NOT_MEMBER = "Не вижу вас в этой группе. Добавить себя могут только её участники."
+
+
 async def self_register(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
     """Someone pressed "add my birthday" in a group: offer the date from their profile, or ask for it."""
     user = update.effective_user
+    if not await is_member(context.bot, chat_id, user.id):
+        await say(update, NOT_MEMBER, MAIN_KEYBOARD)
+        return
     with db() as conn:
         title = group_title(conn, chat_id)
-    if not await is_member(context.bot, chat_id, user.id):
-        await say(update, f"Не вижу вас в группе «{title}». Добавить себя могут только её участники.", MAIN_KEYBOARD)
-        return
     context.user_data.pop("adding", None)
     context.user_data.pop("writing_greeting", None)
     birthdate = None
@@ -819,29 +868,80 @@ def manual_entry(conn: sqlite3.Connection, chat_id: int, full_name: str, day: in
     return None
 
 
+def record_self(
+    conn: sqlite3.Connection, chat_id: int, user_id: int, full_name: str, day: int, month: int, year: int | None
+) -> tuple[str, tuple[int, int] | None]:
+    """Put a person who adds themselves on the list: ("saved", None), ("full", None) or ("kept", (day, month)).
+
+    Their own entry takes any date. An entry someone else typed is only tagged and gets a missing year: its date
+    stays, so a member can't take over somebody's entry and move it.
+    """
+    row = conn.execute(
+        "SELECT rowid, day, month, self_added FROM birthdays WHERE chat_id = ? AND user_id = ?", (chat_id, user_id)
+    ).fetchone()
+    if row:
+        rowid, old_day, old_month, own = row
+        if own:
+            conn.execute(
+                "UPDATE birthdays SET day = ?, month = ?, year = COALESCE(?, year) WHERE rowid = ?",
+                (day, month, year, rowid),
+            )
+            return "saved", None
+        if (old_day, old_month) != (day, month):
+            return "kept", (old_day, old_month)
+        conn.execute("UPDATE birthdays SET year = COALESCE(year, ?) WHERE rowid = ?", (year, rowid))
+        return "saved", None
+    # Someone may have added this person already under another name: tag that entry instead of a duplicate.
+    found = manual_entry(conn, chat_id, full_name, day, month)
+    if found:
+        conn.execute(
+            "UPDATE birthdays SET user_id = ?, year = COALESCE(year, ?) WHERE rowid = ?", (user_id, year, found[0])
+        )
+        return "saved", None
+    if list_full(conn, chat_id):
+        return "full", None
+    # A new entry of their own. Never overwrite someone else's entry that happens to have the same name.
+    base = (full_name.strip() or "Без имени")[:MAX_NAME]
+    name, n = base, 2
+    while conn.execute(
+        "SELECT 1 FROM birthdays WHERE chat_id = ? AND name = ? COLLATE NOCASE", (chat_id, name)
+    ).fetchone():
+        suffix = f" ({n})"
+        name, n = base[: MAX_NAME - len(suffix)] + suffix, n + 1
+    conn.execute(
+        "INSERT INTO birthdays (chat_id, name, day, month, year, user_id, self_added) VALUES (?, ?, ?, ?, ?, ?, 1)",
+        (chat_id, name, day, month, year, user_id),
+    )
+    return "saved", None
+
+
 async def save_self(
     update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, day: int, month: int, year: int | None
 ) -> None:
     user = update.effective_user
-    with db() as conn:
-        title = group_title(conn, chat_id)
+    try:
+        # The date may come from button data, which a modified client can fill with anything.
+        day, month, year = check_date(day, month, year)
+    except ValueError:
+        await say(update, "Не понял дату 🙈 Напишите так: 30 декабря или 30.12.1995")
+        return
     if not await is_member(context.bot, chat_id, user.id):
-        await say(update, f"Не вижу вас в группе «{title}». Добавить себя могут только её участники.")
+        await say(update, NOT_MEMBER)
         return
     with db() as conn:
-        # Someone may have added this person already under another name: update that entry instead of a duplicate.
-        row = conn.execute(
-            "SELECT rowid FROM birthdays WHERE chat_id = ? AND user_id = ?", (chat_id, user.id)
-        ).fetchone()
-        if not row:
-            row = manual_entry(conn, chat_id, user.full_name, day, month)
-        if row:
-            conn.execute(
-                "UPDATE birthdays SET day = ?, month = ?, year = COALESCE(?, year), user_id = ? WHERE rowid = ?",
-                (day, month, year, user.id, row[0]),
-            )
-    if not row:
-        save_birthday(chat_id, user.full_name, day, month, year, user.id)
+        title = group_title(conn, chat_id)
+        outcome, kept = record_self(conn, chat_id, user.id, user.full_name, day, month, year)
+    if outcome == "kept":
+        await say(
+            update,
+            f"Вас уже записали в «{title}»: {human_date(*kept)}. Эту запись добавил админ, "
+            "поменять в ней дату может только админ группы.",
+            MAIN_KEYBOARD,
+        )
+        return
+    if outcome == "full":
+        await say(update, LIST_FULL, MAIN_KEYBOARD)
+        return
     await say(
         update,
         f"✅ Готово! Записал вас в «{title}»: {human_date(day, month, year)}.\n"
@@ -857,7 +957,9 @@ async def choose(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: in
         if not await is_admin(context.bot, chat_id, user.id):
             with db() as conn:
                 title = group_title(conn, chat_id)
-            await say(update, not_admin_text(title))
+            # The title only for members: others shouldn't learn group names by guessing ids.
+            in_group = await is_member(context.bot, chat_id, user.id)
+            await say(update, not_admin_text(f"«{title}»" if in_group else "этой группы"))
             return
         with contextlib.suppress(TelegramError):
             chat = await context.bot.get_chat(chat_id)
@@ -995,21 +1097,45 @@ async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
     text, rowid = save_birthday(chat_id, name, day, month, year, user_id)
+    if rowid is None:
+        await say(update, text, header=header)
+        return
     context.user_data["last_added"] = rowid
     if as_channel:
         text += "\nОтметить в поздравлении не получится: это сообщение отправлено от имени канала, а не человека."
     await say(update, text, personal_button(rowid) if is_private(update) else None, header=header)
 
 
+LIST_FULL = f"В этом списке уже {MAX_BIRTHDAYS} дней рождения, больше не помещается. Удалите лишние: 🗑 Удалить."
+
+
+def list_full(conn: sqlite3.Connection, chat_id: int, name: str | None = None) -> bool:
+    """No room for one more entry; updating an existing name is always fine."""
+    if (
+        name is not None
+        and conn.execute(
+            "SELECT 1 FROM birthdays WHERE chat_id = ? AND name = ? COLLATE NOCASE", (chat_id, name)
+        ).fetchone()
+    ):
+        return False
+    (count,) = conn.execute("SELECT count(*) FROM birthdays WHERE chat_id = ?", (chat_id,)).fetchone()
+    return count >= MAX_BIRTHDAYS
+
+
 def save_birthday(
     chat_id: int, name: str, day: int, month: int, year: int | None, user_id: int | None
-) -> tuple[str, int]:
+) -> tuple[str, int | None]:
+    """(reply, rowid) for an entry an admin (or the owner of a personal list) typed; rowid None if the list is full."""
     name = name[:MAX_NAME]
     with db() as conn:
+        if list_full(conn, chat_id, name):
+            return LIST_FULL, None
+        # An admin's entry is the admin's: self_added = 0, so self-registration won't move its date later.
         conn.execute(
             """INSERT INTO birthdays (chat_id, name, day, month, year, user_id) VALUES (?, ?, ?, ?, ?, ?)
                ON CONFLICT (chat_id, name COLLATE NOCASE)
-               DO UPDATE SET day = excluded.day, month = excluded.month, year = excluded.year, user_id = excluded.user_id""",
+               DO UPDATE SET day = excluded.day, month = excluded.month, year = excluded.year,
+                             user_id = excluded.user_id, self_added = 0""",
             (chat_id, name, day, month, year, user_id),
         )
         (rowid,) = conn.execute(
@@ -1060,8 +1186,11 @@ async def show_list(update: Update, context: ContextTypes.DEFAULT_TYPE, limit: i
         else "Пока пусто. Админы могут добавить дни рождения в личке со мной."
     )
     with db() as conn:
-        text = list_text(conn, chat_id, today(), limit=limit, empty=empty)
-    await say(update, text, None if is_private(update) else GROUP_BUTTONS, header=header)
+        text = list_text(conn, chat_id, today(), limit=limit, empty=empty, max_len=None)
+    pages = chunks(text, MAX_TEXT - len(header))  # a long list goes out in several messages
+    for page in pages[:-1]:
+        await say(update, page, header=header)
+    await say(update, pages[-1], None if is_private(update) else GROUP_BUTTONS, header=header)
 
 
 async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1165,8 +1294,9 @@ async def free_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: st
     if quick:
         name, (day, month, year) = quick
         reply, rowid = save_birthday(chat_id, name, day, month, year, None)
-        context.user_data["last_added"] = rowid
-        await say(update, reply, personal_button(rowid), header=header)
+        if rowid is not None:
+            context.user_data["last_added"] = rowid
+        await say(update, reply, personal_button(rowid) if rowid else None, header=header)
         return
     day, month, year = bare
     with db() as conn:
@@ -1235,8 +1365,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if target:
         chat_id, header = target
         text, rowid = save_birthday(chat_id, adding["name"], day, month, year, None)
-        context.user_data["last_added"] = rowid
-        await say(update, text, personal_button(rowid), header=header)
+        if rowid is not None:
+            context.user_data["last_added"] = rowid
+        await say(update, text, personal_button(rowid) if rowid else None, header=header)
 
 
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1255,15 +1386,20 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif data.startswith("me+:"):
         _, chat_id, day, month, year = data.split(":")
         await query.edit_message_reply_markup(None)
+        # save_self checks membership and the date: the data comes from the client.
         await save_self(update, context, int(chat_id), int(day), int(month), int(year) or None)
     elif data.startswith("me?:"):
         chat_id = int(data[4:])
+        await query.edit_message_reply_markup(None)
+        if not await is_member(context.bot, chat_id, update.effective_user.id):
+            await say(update, NOT_MEMBER)
+            return
         with db() as conn:
             title = group_title(conn, chat_id)
-        await query.edit_message_reply_markup(None)
         await ask_own_date(update, context, chat_id, title)
     elif data == "demo":
-        target = await resolve(update, context, change=False)
+        # Shows personal greetings, meant as a surprise: in a group only admins may see them.
+        target = await resolve(update, context, change=not is_private(update))
         if target:
             with db() as conn:
                 messages = demo_messages(conn, target[0], today())
@@ -1312,7 +1448,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def greetings_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str) -> None:
     query = update.callback_query
-    target = await resolve(update, context, change=data in ("g+",) or data.startswith("g-:"))
+    # Viewing the texts in a group is for admins too: personal greetings are meant as a surprise.
+    change = data in ("g+",) or data.startswith("g-:") or (data != "settings" and not is_private(update))
+    target = await resolve(update, context, change=change)
     if not target:
         return
     chat_id, header = target
@@ -1342,7 +1480,8 @@ async def greetings_button(update: Update, context: ContextTypes.DEFAULT_TYPE, d
 
 async def person_button(update: Update, context: ContextTypes.DEFAULT_TYPE, data: str) -> None:
     query = update.callback_query
-    target = await resolve(update, context, change=data.startswith(("p+:", "p-:")))
+    # In a group only admins see who has a personal greeting and what it says: it's meant as a surprise.
+    target = await resolve(update, context, change=data.startswith(("p+:", "p-:")) or not is_private(update))
     if not target:
         return
     chat_id, header = target
@@ -1464,17 +1603,23 @@ async def send_due(context: ContextTypes.DEFAULT_TYPE) -> None:
     now = dt.datetime.now(TZ)
     with db() as conn:
         due = due_messages(conn, now)
-    sent: set[tuple[int, str]] = set()
+    done: dict[tuple[int, str], bool] = {}
     for chat_id, kind, text in due:
+        ok = True
         try:
             await context.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
-        except TelegramError as e:
+        except (Forbidden, BadRequest, ChatMigrated) as e:
+            # Kicked, chat gone or moved: retrying won't help, so it counts as done for today.
             log.warning("could not send to chat %s: %s", chat_id, e)
-        sent.add((chat_id, kind))
-    # Marked even on failure, so a chat that kicked the bot isn't retried every minute all day.
+        except TelegramError as e:
+            # Flood control or network trouble: try again on the next run, a minute later.
+            log.warning("will retry chat %s: %s", chat_id, e)
+            ok = False
+        done[(chat_id, kind)] = done.get((chat_id, kind), True) and ok
     with db() as conn:
-        for chat_id, kind in sent:
-            set_setting(conn, chat_id, "last_sent" if kind == "today" else "last_before", now.date().isoformat())
+        for (chat_id, kind), ok in done.items():
+            if ok:
+                set_setting(conn, chat_id, "last_sent" if kind == "today" else "last_before", now.date().isoformat())
 
 
 async def post_init(app: Application) -> None:
@@ -1482,13 +1627,94 @@ async def post_init(app: Application) -> None:
     await app.bot.set_my_commands(GROUP_COMMANDS, scope=BotCommandScopeAllGroupChats())
 
 
+# A bot token: digits, a colon, a long secret. It is also in every Bot API URL (https://api.telegram.org/bot<token>/).
+TOKEN_RE = re.compile(r"\d{5,}:[A-Za-z0-9_-]{30,}")
+
+
+def scrub(value):
+    """The value with any bot token replaced, looking inside dicts and lists."""
+    if isinstance(value, str):
+        token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+        if token:
+            value = value.replace(token, "[REDACTED]")
+        return TOKEN_RE.sub("[REDACTED]", value)
+    if isinstance(value, dict):
+        return {key: scrub(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub(item) for item in value]
+    return value
+
+
+def scrub_event(event, hint):
+    return scrub(event)
+
+
+def scrub_breadcrumb(crumb, hint):
+    return scrub(crumb)
+
+
 def init_sentry() -> bool:
-    """Error reporting is on only when SENTRY_DSN is set; log errors reach Sentry through its logging integration."""
+    """Error reporting is on only when SENTRY_DSN is set; log errors reach Sentry through its logging integration.
+
+    Nothing private leaves: no HTTP breadcrumbs (Bot API URLs carry the token), no local variables (they hold
+    messages, names and birthdays), no user info, and any token that slips into a text is cut out before sending.
+    """
     dsn = os.environ.get("SENTRY_DSN", "").strip()
     if not dsn:
         return False
-    sentry_sdk.init(dsn=dsn)
+    sentry_sdk.init(
+        dsn=dsn,
+        disabled_integrations=[HttpxIntegration()],
+        data_collection={"user_info": False, "stack_frame_variables": False},
+        before_send=scrub_event,
+        before_breadcrumb=scrub_breadcrumb,
+    )
     return True
+
+
+# Recent update times per user, for flood control, and when a flood was last logged.
+_recent: dict[int, collections.deque] = {}
+_flood_logged: dict[int, float] = {}
+
+
+def flooding(user_id: int, now: float) -> bool:
+    """True if the user already sent FLOOD_LIMIT updates in the last FLOOD_WINDOW seconds."""
+    if len(_recent) > 10_000:  # forget users who went quiet, so the map doesn't grow forever
+        for uid in [uid for uid, times in _recent.items() if not times or now - times[-1] > FLOOD_WINDOW]:
+            del _recent[uid]
+            _flood_logged.pop(uid, None)
+    times = _recent.setdefault(user_id, collections.deque())
+    while times and now - times[0] > FLOOD_WINDOW:
+        times.popleft()
+    if len(times) >= FLOOD_LIMIT:
+        return True
+    times.append(now)
+    return False
+
+
+async def throttle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs before every handler: drops messages and button taps from someone flooding the bot.
+
+    Each of them costs Telegram API calls, and a flood would get the whole bot rate-limited, reminders included.
+    """
+    user = update.effective_user
+    if user is None or (update.callback_query is None and (update.message is None or update.message.text is None)):
+        return  # membership changes and service messages always go through
+    now = time.monotonic()
+    if flooding(user.id, now):
+        if now - _flood_logged.get(user.id, -FLOOD_WINDOW) > FLOOD_WINDOW:  # one line per window, not per update
+            _flood_logged[user.id] = now
+            log.warning("flood from user %s, ignoring for a while", user.id)
+        raise ApplicationHandlerStop
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log the error (and so report it to Sentry) and tell the user in private messages; groups stay quiet."""
+    log.error("update %s failed", getattr(update, "update_id", None), exc_info=context.error)
+    if isinstance(update, Update) and update.effective_message and update.effective_chat:
+        if update.effective_chat.type == ChatType.PRIVATE:
+            with contextlib.suppress(TelegramError):
+                await update.effective_message.reply_text("Что-то пошло не так 🙈 Попробуйте ещё раз.")
 
 
 def main() -> None:
@@ -1504,8 +1730,12 @@ def main() -> None:
         .token(os.environ["TELEGRAM_BOT_TOKEN"])
         .persistence(persistence)
         .post_init(post_init)
+        # Waits instead of hitting Telegram's flood limits, and retries once a RetryAfter is over.
+        .rate_limiter(AIORateLimiter(max_retries=3))
         .build()
     )
+    app.add_handler(TypeHandler(Update, throttle), group=-1)
+    app.add_error_handler(on_error)
     app.add_handler(CommandHandler(["start", "help"], help_cmd))
     app.add_handler(CommandHandler("add", add_cmd))
     app.add_handler(CommandHandler("remove", remove_cmd))

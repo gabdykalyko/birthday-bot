@@ -1,0 +1,6 @@
+# Dev tools on top of the runtime set. requirements-dev.txt is compiled from this file with hashes:
+#   pip-compile --generate-hashes --strip-extras requirements-dev.in
+-c requirements.txt
+-r requirements.in
+pytest==9.2.0
+ruff==0.17.7
