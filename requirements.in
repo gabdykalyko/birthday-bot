@@ -1,0 +1,4 @@
+# Top-level runtime dependencies. requirements.txt is compiled from this file with hashes:
+#   pip-compile --generate-hashes --strip-extras requirements.in
+python-telegram-bot[job-queue,rate-limiter]==22.8
+sentry-sdk==3.1.0

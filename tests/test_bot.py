@@ -444,7 +444,12 @@ fake_bot.get_chat_member, fake_bot.get_chat = get_chat_member, get_chat
 
 u, c, r = fake(STRANGER, STRANGER, chat_type="private", args=[f"me{GROUP}"])
 run(bot.help_cmd(u, c))
-assert r[0].startswith("Не вижу вас в группе «Семья»"), r
+assert r[0] == bot.NOT_MEMBER and "Семья" not in r[0], r  # an outsider doesn't learn the group's name
+edits, r = tap(STRANGER, STRANGER, f"me?:{GROUP}")
+assert r == [bot.NOT_MEMBER], r
+u, c, r = fake(STRANGER, STRANGER, chat_type="private", args=[f"g{GROUP}"])
+run(bot.help_cmd(u, c))
+assert "среди админов этой группы" in r[0] and "Семья" not in r[0], r
 
 data = {}
 u, c, r = fake(ADMIN_ID, ADMIN_ID, chat_type="private", args=[f"me{GROUP}"], user_data=data)
@@ -475,6 +480,14 @@ edits, r = tap(MEMBER_ID, MEMBER_ID, f"me+:{GROUP}:30:12:0")
 assert conn.execute(
     "SELECT day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, MEMBER_ID)
 ).fetchone() == (30, 12, None)
+# a forged button with an impossible date is refused and changes nothing
+for forged in [f"me+:{GROUP}:31:2:0", f"me+:{GROUP}:1:13:0", f"me+:{GROUP}:1:1:3000"]:
+    edits, r = tap(MEMBER_ID, MEMBER_ID, forged)
+    assert r[-1].startswith("Не понял дату"), (forged, r)
+assert conn.execute(
+    "SELECT day, month, year FROM birthdays WHERE chat_id = ? AND user_id = ?", (GROUP, MEMBER_ID)
+).fetchall() == [(30, 12, None)]
+bot.list_text(conn, GROUP, dt.date(2026, 5, 1))  # the list still works
 conn.execute("DELETE FROM birthdays WHERE user_id IN (?, ?)", (ADMIN_ID, MEMBER_ID))
 
 # a typed entry "Олег" 30.12 gets the tag when Oleg adds himself with the same date, no duplicate
@@ -494,6 +507,54 @@ conn.execute("INSERT INTO birthdays (chat_id, name, day, month) VALUES (?, 'Пе
 assert bot.manual_entry(conn, GROUP, "Олег РМ", 1, 1) is None  # two candidates, no name match: don't guess
 conn.execute("DELETE FROM birthdays WHERE chat_id = ? AND name IN ('Настя', 'Петя')", (GROUP,))
 conn.execute("DELETE FROM birthdays WHERE chat_id = ? AND name IN ('Олег', 'Олежка')", (GROUP,))
+
+# a member can't take over an entry an admin typed and move it, or change its year
+conn.execute("INSERT INTO birthdays (chat_id, name, day, month, year) VALUES (?, 'Аня', 7, 7, 1990)", (GROUP,))
+data = {"self_reg": GROUP}
+u, c, r = fake(MEMBER_ID, MEMBER_ID, chat_type="private", text="7.07.2000", user_data=data)
+u.effective_user.full_name = "Злой"
+run(bot.on_text(u, c))  # the only untagged entry that day gets tagged, as designed, but keeps its year
+assert conn.execute(
+    "SELECT day, month, year, user_id FROM birthdays WHERE chat_id = -100 AND name = 'Аня'"
+).fetchone() == (
+    7,
+    7,
+    1990,
+    MEMBER_ID,
+)
+data = {"self_reg": GROUP}
+u, c, r = fake(MEMBER_ID, MEMBER_ID, chat_type="private", text="1 января", user_data=data)
+run(bot.on_text(u, c))
+assert "поменять в ней дату может только админ" in r[0], r
+assert conn.execute("SELECT day, month FROM birthdays WHERE chat_id = -100 AND name = 'Аня'").fetchone() == (7, 7)
+conn.execute("DELETE FROM birthdays WHERE chat_id = -100 AND name = 'Аня'")
+# nor overwrite an entry by taking the same name: they get their own entry next to it
+data = {"self_reg": GROUP}
+u, c, r = fake(21, 21, chat_type="private", text="3.03", user_data=data)
+u.effective_user.full_name = "Вася"
+run(bot.on_text(u, c))
+assert conn.execute(
+    "SELECT name, day, month, user_id, self_added FROM birthdays WHERE chat_id = ? AND name LIKE 'Вася%' ORDER BY name",
+    (GROUP,),
+).fetchall() == [("Вася", 1, 2, None, 0), ("Вася (2)", 3, 3, 21, 1)]
+# their own entry they may move; once an admin re-adds it under the same name, it's the admin's
+data = {"self_reg": GROUP}
+u, c, r = fake(21, 21, chat_type="private", text="4.04", user_data=data)
+run(bot.on_text(u, c))
+assert conn.execute("SELECT day, month FROM birthdays WHERE user_id = 21").fetchone() == (4, 4)
+bot.save_birthday(GROUP, "Вася (2)", 5, 5, None, 21)
+data = {"self_reg": GROUP}
+u, c, r = fake(21, 21, chat_type="private", text="6.06", user_data=data)
+run(bot.on_text(u, c))
+assert conn.execute("SELECT day, month, self_added FROM birthdays WHERE user_id = 21").fetchone() == (5, 5, 0)
+conn.execute("DELETE FROM birthdays WHERE user_id = 21")
+
+# in a group only admins see personal greetings and the demo: they're meant as a surprise
+for data_ in ["pp", f"p:{katya}", "g", "demo"]:
+    edits, r = tap(GROUP, MEMBER_ID, data_, chat_type="group")
+    assert edits == [] and len(r) == 1 and "только админы" in r[0], (data_, edits, r)
+edits, r = tap(GROUP, ADMIN_ID, "pp", chat_type="group")
+assert "Для кого своё поздравление" in edits[0], edits
 
 # in the group an admin replies to someone's message with /add Name date -> tagged
 u, c, r = fake(GROUP, ADMIN_ID, args=["Дима", "28.12"])
@@ -552,6 +613,91 @@ due = bot.due_messages(conn, dt.datetime(2026, 12, 21, 9, 0, tzinfo=bot.TZ))
 assert any(c == 77 and k == "before" and "@" not in t for c, k, t in due), due
 assert "@" not in bot.list_text(conn, 77, dt.date(2026, 12, 13))
 
+# --- long lists and the size limit -------------------------------------------
+conn.executemany(
+    "INSERT INTO birthdays (chat_id, name, day, month) VALUES (88, ?, ?, ?)",
+    [(f"Человек с длинным именем {i}", i % 28 + 1, i % 12 + 1) for i in range(200)],
+)
+short = bot.list_text(conn, 88, dt.date(2026, 1, 1))
+assert len(short) <= bot.MAX_TEXT and short.endswith("не помещаются в одно сообщение"), short[-80:]
+assert bot.list_text(conn, 88, dt.date(2026, 1, 1), limit=5).endswith("…и ещё 195, нажмите 📋 Все")
+full = bot.list_text(conn, 88, dt.date(2026, 1, 1), max_len=None)
+pages = bot.chunks(full)
+assert len(pages) > 1 and all(len(p) <= bot.MAX_TEXT for p in pages) and "\n".join(pages) == full
+bot.MAX_BIRTHDAYS = 200
+assert bot.save_birthday(88, "Ещё один", 1, 1, None, None) == (bot.LIST_FULL, None)
+assert bot.save_birthday(88, "Человек с длинным именем 0", 2, 2, None, None)[1] is not None  # updating is fine
+bot.MAX_BIRTHDAYS = 500
+
+# --- reminders retry after flood control, not after being kicked ---------------
+conn.execute("INSERT INTO birthdays (chat_id, name, day, month) VALUES (61, 'Флуд', 9, 9)")
+conn.execute("INSERT INTO birthdays (chat_id, name, day, month) VALUES (62, 'Кик', 9, 9)")
+
+
+class FailingBot:
+    async def send_message(self, chat_id, text, **kwargs):
+        if chat_id == 61:
+            raise bot.TelegramError("Flood control exceeded")
+        if chat_id == 62:
+            raise bot.Forbidden("bot was kicked")
+
+
+real_now = bot.dt.datetime
+bot.dt.datetime = type(
+    "Now", (real_now,), {"now": classmethod(lambda cls, tz=None: real_now(2026, 9, 9, 12, 0, tzinfo=tz))}
+)
+try:
+    run(bot.send_due(NS(bot=FailingBot())))
+finally:
+    bot.dt.datetime = real_now
+assert conn.execute("SELECT last_sent FROM chats WHERE chat_id = 61").fetchone() is None
+assert conn.execute("SELECT last_sent FROM chats WHERE chat_id = 62").fetchone() == ("2026-09-09",)
+
+# --- flood control, errors, settings columns -----------------------------------
+assert not any(bot.flooding(999, 0.0) for _ in range(bot.FLOOD_LIMIT))
+assert bot.flooding(999, 1.0) and not bot.flooding(999, bot.FLOOD_WINDOW + 1)
+
+
+class ErrUpdate(bot.Update):
+    def __init__(self, chat_type, replies):
+        super().__init__(update_id=1)
+        with self._unfrozen():
+            self.fake = (chat_type, replies)
+
+    @property
+    def effective_chat(self):
+        return NS(type=self.fake[0])
+
+    @property
+    def effective_message(self):
+        async def reply_text(text, **kwargs):
+            self.fake[1].append(text)
+
+        return NS(reply_text=reply_text)
+
+
+run(bot.on_error(bot.Update(1), NS(error=None)))  # no message: nothing to answer, nothing breaks
+replies = []
+run(bot.on_error(ErrUpdate("private", replies), NS(error=None)))
+assert replies == ["Что-то пошло не так 🙈 Попробуйте ещё раз."], replies
+replies = []
+run(bot.on_error(ErrUpdate("group", replies), NS(error=None)))
+assert replies == []  # groups stay quiet
+try:
+    bot.set_setting(conn, 1, "chat_id = 0; --", 1)
+    raise AssertionError("set_setting took a foreign column")
+except ValueError:
+    pass
+
+# --- sentry never sees the bot token -----------------------------------------
+TOKEN = "123456789:AAH" + "x" * 32
+os.environ["TELEGRAM_BOT_TOKEN"] = TOKEN
+crumb = {"data": {"url": f"https://api.telegram.org/bot{TOKEN}/getUpdates"}, "message": f"failed {TOKEN}"}
+assert TOKEN not in repr(bot.scrub_breadcrumb(crumb, {}))
+event = {"exception": {"values": [{"value": f"bot{TOKEN[:-1]}y"}]}, "breadcrumbs": {"values": [crumb]}}
+assert "AAH" not in repr(bot.scrub_event(event, {}))
+os.environ.pop("TELEGRAM_BOT_TOKEN")
+
 # --- real defaults: greeting at midnight, heads-up in the daytime -------------
 bot.BEFORE_AT = "10:00"
 conn.execute("INSERT INTO birthdays (chat_id, name, day, month, year) VALUES (3, 'Полночь', 20, 3, NULL)")
@@ -574,6 +720,8 @@ old.close()
 bot.DB_PATH, bot._schema_ready = old_path, False
 with bot.db() as migrated:
     assert migrated.execute("SELECT name, user_id FROM birthdays").fetchall() == [("Старый", None)]
+    # the self_added column is added to a live database with 0 (an admin's entry) for every existing row
+    assert migrated.execute("SELECT self_added FROM birthdays").fetchall() == [(0,)]
     assert bot.settings(migrated, 5) == ("09:00", 3)
 
 # --- sentry is off unless SENTRY_DSN is set -----------------------------------
@@ -581,6 +729,11 @@ os.environ.pop("SENTRY_DSN", None)
 assert bot.init_sentry() is False
 os.environ["SENTRY_DSN"] = "https://key@o0.ingest.sentry.io/1"
 assert bot.init_sentry() is True
+client = bot.sentry_sdk.get_client()
+assert "httpx" not in client.integrations  # no HTTP breadcrumbs with the token in the URL
+assert client.options["before_send"] is bot.scrub_event and client.options["before_breadcrumb"] is bot.scrub_breadcrumb
+assert client.options["data_collection"]["stack_frame_variables"] is False
+assert client.options["data_collection"]["user_info"] is False
 os.environ.pop("SENTRY_DSN")
 
 print("ok")
